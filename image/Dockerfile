@@ -51,7 +51,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && sed -i -e 's/^[[:space:]]*#[[:space:]]*udev_sync = 1/udev_sync = 0/' \
            -e 's/^[[:space:]]*#[[:space:]]*udev_rules = 1/udev_rules = 0/' \
-           -e 's|^[[:space:]]*#[[:space:]]*global_filter = \[ "a|\.\*|" \]|global_filter = [ "r|^/dev/drbd|" ]|' /etc/lvm/lvm.conf \
+           -e 's@^[[:space:]]*#[[:space:]]*global_filter = \[ "a|\.\*|" \]@global_filter = [ "r|^/dev/drbd|" ]@' /etc/lvm/lvm.conf \
  && grep -q '^[[:space:]]*udev_sync = 0' /etc/lvm/lvm.conf \
  && grep -q '^[[:space:]]*udev_rules = 0' /etc/lvm/lvm.conf \
  && grep -q '^[[:space:]]*global_filter = \[ "r|\^/dev/drbd|" \]' /etc/lvm/lvm.conf
