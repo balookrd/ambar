@@ -10,8 +10,9 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::exec::{Output, Runner, command_line};
+use crate::exec::{DEFAULT_COMMAND_TIMEOUT, Output, Runner, command_line};
 
 /// Offset of the ext4 superblock magic: superblock at 1024 plus 56.
 const EXT4_MAGIC_OFFSET: u64 = 1080;
@@ -68,6 +69,8 @@ pub enum MountError {
         code: Option<i32>,
         stderr: String,
     },
+    #[error("`{command}` timed out")]
+    TimedOut { command: String },
     /// The two signature checks disagree, or blkid failed in a way that is
     /// not "nothing found".
     #[error("cannot tell whether {device} holds a filesystem: {detail}")]
@@ -174,6 +177,15 @@ pub struct Mounter<'a> {
 /// How many times `unmount` calls `umount` on a stack of mounts.
 const MAX_UMOUNT_ATTEMPTS: usize = 8;
 
+/// Time limit for `mkfs.ext4` with eager inode-table and journal
+/// initialization (`lazy_itable_init=0,lazy_journal_init=0`) over DRBD
+/// Protocol C: at least `DEFAULT_COMMAND_TIMEOUT` (120 s), plus 2 s per
+/// started GiB of volume size.
+pub fn mkfs_timeout(size_bytes: u64) -> Duration {
+    let seconds = 120u64.saturating_add(size_bytes.div_ceil(1 << 30).saturating_mul(2));
+    DEFAULT_COMMAND_TIMEOUT.max(Duration::from_secs(seconds))
+}
+
 impl Mounter<'_> {
     /// Opens the device read-only, reads the ext4 magic at the primary and
     /// the backup superblocks and asks blkid.
@@ -236,12 +248,14 @@ impl Mounter<'_> {
     /// The caller runs it only after `signature` returned `Empty`. `nodiscard`
     /// limits the damage of a wrong decision (no TRIM of the whole device), and
     /// disabling lazy inode-table / journal initialization avoids background
-    /// `ext4lazyinit` replication traffic over DRBD Protocol C.
-    pub fn mkfs_ext4(&self, device: &Path) -> Result<(), MountError> {
+    /// `ext4lazyinit` replication traffic over DRBD Protocol C. The timeout
+    /// scales with `size_bytes` via [`mkfs_timeout`].
+    pub fn mkfs_ext4(&self, device: &Path, size_bytes: u64) -> Result<(), MountError> {
         let name = device.to_string_lossy().into_owned();
-        self.run_checked(
+        self.run_checked_with_timeout(
             "mkfs.ext4",
             &["-q", "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", &name],
+            mkfs_timeout(size_bytes),
         )
         .map(|_| ())
     }
@@ -344,11 +358,27 @@ impl Mounter<'_> {
     }
 
     fn run_checked(&self, program: &str, args: &[&str]) -> Result<Output, MountError> {
+        self.judge_output(program, args, self.runner.run(program, args))
+    }
+
+    fn run_checked_with_timeout(&self, program: &str, args: &[&str], timeout: Duration) -> Result<Output, MountError> {
+        self.judge_output(program, args, self.runner.run_with_timeout(program, args, timeout))
+    }
+
+    fn judge_output(&self, program: &str, args: &[&str], result: io::Result<Output>) -> Result<Output, MountError> {
         let command = command_line(program, args);
-        let output = self.runner.run(program, args).map_err(|e| MountError::Command {
-            command: command.clone(),
-            code: None,
-            stderr: e.to_string(),
+        let output = result.map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                MountError::TimedOut {
+                    command: command.clone(),
+                }
+            } else {
+                MountError::Command {
+                    command: command.clone(),
+                    code: None,
+                    stderr: e.to_string(),
+                }
+            }
         })?;
         if output.success() {
             Ok(output)

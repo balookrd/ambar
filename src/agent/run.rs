@@ -160,7 +160,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::backing::{attach_loop_read_only, detach_loop, has_any_loop_reference, link_device, loop_holders};
+use crate::backing::{attach_loop_read_only, detach_loop, has_any_loop_reference, loop_holders};
 use crate::crd::{MemberNode, NodeKind, NodeStatus, ReplicatedVolume, ReplicatedVolumeSpec, to_volume_spec};
 use crate::drbd::adm::{Drbd, Metadata};
 use crate::drbd::status::{ConnectionState, DiskState, ResourceStatus, Role};
@@ -169,7 +169,7 @@ use crate::membership::{collisions, replica_finalizer};
 use crate::model::valid_volume_group_name;
 use crate::model::{InitialSync, valid_volume_name};
 use crate::paths::Paths;
-use crate::reconcile::{FileState, ReconcileError, Reconciler, status_matches_spec, write_atomically};
+use crate::reconcile::{FileState, ReconcileError, Reconciler, status_matches_spec};
 
 use crate::cli::AgentOptions;
 use crate::metrics::{MetricsHolder, NodeMetricData, VolumeMetricData, render_metrics};
@@ -467,7 +467,8 @@ fn prove_no_data(
     file: FileState,
     volume_group: Option<&str>,
 ) -> Result<(), String> {
-    let now = file_state(paths, volume, volume_group).map_err(|e| format!("cannot inspect the backing file: {e}"))?;
+    let now =
+        file_state(paths, runner, volume, volume_group).map_err(|e| format!("cannot inspect the backing file: {e}"))?;
     if now != file {
         return Err(format!(
             "the backing file was {file:?} at the decision and is {now:?} now; the next pass decides again"
@@ -501,8 +502,9 @@ fn prove_no_data(
                      deleted: check it by hand, then restore the ready marker or run `ambar remove --name {volume}`"
                 ));
             }
-            if volume_group.is_some() {
-                check_metadata_result(runner, volume)
+            if let Some(vg) = volume_group {
+                let dev = crate::backing::lvm_device_path(vg, volume);
+                check_device_metadata_result(runner, volume, minor, std::path::Path::new(&dev))
             } else {
                 prove_pending_metadata(paths, runner, volume, minor)
             }
@@ -510,8 +512,8 @@ fn prove_no_data(
     }
 }
 
-fn check_metadata_result(runner: &dyn Runner, volume: &str) -> Result<(), String> {
-    match (Drbd { runner }).metadata(volume) {
+fn format_metadata_result(res: Result<Metadata, crate::drbd::adm::DrbdError>) -> Result<(), String> {
+    match res {
         Ok(Metadata::Absent | Metadata::Fresh) => Ok(()),
         Ok(Metadata::Used) => Err(
             "the backing file has no ready marker but already holds DRBD metadata; the metadata was not \
@@ -522,9 +524,24 @@ fn check_metadata_result(runner: &dyn Runner, volume: &str) -> Result<(), String
     }
 }
 
+fn check_metadata_result(paths: &Paths, runner: &dyn Runner, volume: &str) -> Result<(), String> {
+    let conf = crate::reconcile::ensure_res_conf(paths, volume)
+        .map_err(|e| format!("cannot write per-volume drbd config: {e}"))?;
+    format_metadata_result(Drbd::with_config(runner, &conf).metadata(volume))
+}
+
+fn check_device_metadata_result(
+    runner: &dyn Runner,
+    volume: &str,
+    minor: u32,
+    device: &std::path::Path,
+) -> Result<(), String> {
+    format_metadata_result(Drbd::new(runner).metadata_on_device(volume, minor, device))
+}
+
 fn prove_pending_metadata(paths: &Paths, runner: &dyn Runner, volume: &str, minor: u32) -> Result<(), String> {
     if prove_device_link(paths, runner, volume).is_ok() {
-        return check_metadata_result(runner, volume);
+        return check_metadata_result(paths, runner, volume);
     }
     let image = paths.image(volume);
     let has_ref = has_any_loop_reference(runner, &image)
@@ -536,58 +553,25 @@ fn prove_pending_metadata(paths: &Paths, runner: &dyn Runner, volume: &str, mino
     let dev =
         attach_loop_read_only(runner, &image).map_err(|e| format!("cannot attach the backing file read-only: {e}"))?;
 
-    struct TempCleanup<'a> {
+    struct LoopCleanup<'a> {
         runner: &'a dyn Runner,
         dev: String,
-        link_created: bool,
-        link_path: std::path::PathBuf,
-        res_created: bool,
-        res_path: std::path::PathBuf,
     }
 
-    impl Drop for TempCleanup<'_> {
+    impl Drop for LoopCleanup<'_> {
         fn drop(&mut self) {
-            if self.link_created {
-                let _ = fs::remove_file(&self.link_path);
-            }
-            if self.res_created {
-                let _ = fs::remove_file(&self.res_path);
-            }
             let _ = detach_loop(self.runner, &self.dev);
         }
     }
 
-    let link_path = paths.device_link(volume);
-    let link_existed = link_path.is_symlink();
-    if let Err(e) = link_device(&link_path, &dev) {
-        let _ = detach_loop(runner, &dev);
-        return Err(format!("cannot create temporary device link: {e}"));
-    }
-
-    let res_path = paths.res_file(volume);
-    let res_created = if !res_path.exists() {
-        let dummy = format!(
-            "resource {volume} {{\n  device /dev/drbd{minor};\n  disk {};\n  meta-disk internal;\n}}\n",
-            link_path.display()
-        );
-        if let Some(parent) = res_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        write_atomically(&res_path, &dummy).is_ok()
-    } else {
-        false
-    };
-
-    let cleanup = TempCleanup {
+    let cleanup = LoopCleanup {
         runner,
-        dev,
-        link_created: !link_existed,
-        link_path,
-        res_created,
-        res_path,
+        dev: dev.clone(),
     };
 
-    let result = check_metadata_result(runner, volume);
+    // Inspect internal DRBD v09 metadata directly via `drbdmeta` without
+    // writing any temporary `.res` under `/etc/drbd.d` or altering `/dev/ambar`.
+    let result = check_device_metadata_result(runner, volume, minor, std::path::Path::new(&dev));
     drop(cleanup);
     result
 }
@@ -705,7 +689,7 @@ impl Agent {
     async fn read_local(&self, volume: &str) -> Result<Local, AgentError> {
         let name = volume.to_string();
         let vg = self.options.volume_group.clone();
-        self.blocking(move |paths, _| local(paths, &name, vg.as_deref()))
+        self.blocking(move |paths, runner| local(paths, runner, &name, vg.as_deref()))
             .await?
             .map_err(|e| Self::reconcile_error(volume, e))
     }
@@ -713,7 +697,7 @@ impl Agent {
     pub(crate) async fn read_status(&self, volume: &str) -> Result<Option<ResourceStatus>, ReconcileError> {
         let name = volume.to_string();
         match self
-            .blocking(move |_, runner| Drbd { runner }.status(&name).map_err(ReconcileError::from))
+            .blocking(move |_, runner| Drbd::new(runner).status(&name).map_err(ReconcileError::from))
             .await
         {
             Ok(result) => result,
@@ -727,7 +711,7 @@ impl Agent {
 
     pub(crate) async fn read_all_statuses(&self) -> Result<Vec<ResourceStatus>, ReconcileError> {
         match self
-            .blocking(move |_, runner| Drbd { runner }.all_statuses().map_err(ReconcileError::from))
+            .blocking(move |_, runner| Drbd::new(runner).all_statuses().map_err(ReconcileError::from))
             .await
         {
             Ok(result) => result,
@@ -836,14 +820,15 @@ impl Agent {
         Outcome::Refused(refusal)
     }
 
-    /// One pass for one volume name: read the object and the local state,
-    /// decide, act, report status.
+    /// One pass for one volume name: read the live object and the local state,
+    /// decide, act, report status. Always reads live from the API so callers
+    /// like `NodeStageVolume` immediately see patches they just wrote.
     pub async fn reconcile_one(&self, volume: &str) -> Result<Outcome, AgentError> {
         if !valid_volume_name(volume) {
             return Ok(Self::invalid_volume_outcome(volume));
         }
         let _guard = self.locks.lock(volume).await;
-        self.reconcile_one_locked(volume, None).await
+        self.reconcile_one_locked(volume, None, false).await
     }
 
     /// Non-blocking variant for `serve`: returns `Ok(None)` when the volume lock
@@ -859,18 +844,18 @@ impl Agent {
         let Some(_guard) = self.locks.try_lock(volume) else {
             return Ok(None);
         };
-        self.reconcile_one_locked(volume, peers_snapshot).await.map(Some)
+        self.reconcile_one_locked(volume, peers_snapshot, true).await.map(Some)
     }
 
-    async fn reconcile_one_locked(
+    async fn decide_task(
         &self,
         volume: &str,
+        object: Option<&ReplicatedVolume>,
+        local: Local,
         peers_snapshot: Option<&[(String, u32, u16)]>,
-    ) -> Result<Outcome, AgentError> {
-        let object = self.volumes.get_cached(volume).await?;
-        let local = self.read_local(volume).await?;
-        let task = match &object {
-            None => decide(&self.node, volume, None, local),
+    ) -> Result<Task, AgentError> {
+        match object {
+            None => Ok(decide(&self.node, volume, None, local)),
             Some(object) => {
                 let fetched;
                 let all: &[(String, u32, u16)] = match peers_snapshot {
@@ -894,9 +879,30 @@ impl Agent {
                     finalizers: &finalizers,
                     collides_with: &collides_with,
                 };
-                decide(&self.node, volume, Some(&view), local)
+                Ok(decide(&self.node, volume, Some(&view), local))
             }
+        }
+    }
+
+    async fn reconcile_one_locked(
+        &self,
+        volume: &str,
+        peers_snapshot: Option<&[(String, u32, u16)]>,
+        use_cache: bool,
+    ) -> Result<Outcome, AgentError> {
+        let mut object = if use_cache {
+            self.volumes.get_cached(volume).await?
+        } else {
+            self.volumes.get(volume).await?
         };
+        let local = self.read_local(volume).await?;
+        let mut task = self.decide_task(volume, object.as_ref(), local, peers_snapshot).await?;
+        // Destructive tasks must never act on a potentially stale reflector
+        // cache entry: re-read the live object and re-evaluate the decision.
+        if use_cache && matches!(task, Task::CleanDiskless | Task::DeleteReplica | Task::RetireReplica) {
+            object = self.volumes.get(volume).await?;
+            task = self.decide_task(volume, object.as_ref(), local, peers_snapshot).await?;
+        }
         match task {
             Task::Ignore => self.ignore(volume, object.as_ref()).await,
             Task::Apply { spec, mark_done } => self.apply(volume, object.as_ref(), spec, mark_done).await,
@@ -1033,7 +1039,7 @@ impl Agent {
         let file = {
             let name = volume.to_string();
             let vg = self.options.volume_group.clone();
-            self.blocking(move |paths, _| file_state(paths, &name, vg.as_deref()))
+            self.blocking(move |paths, runner| file_state(paths, runner, &name, vg.as_deref()))
                 .await?
         };
         let file = match file {
@@ -1094,7 +1100,7 @@ impl Agent {
                 let drbd_state = Cell::new(false);
                 let vg_guard = vg.clone();
                 let guard = || {
-                    let status = Drbd { runner }
+                    let status = Drbd::new(runner)
                         .status(&name)
                         .map_err(|e| format!("cannot read the DRBD status: {e}"))?;
                     match &check {
@@ -1170,7 +1176,7 @@ impl Agent {
         let file = {
             let name = volume.to_string();
             let vg = self.options.volume_group.clone();
-            self.blocking(move |paths, _| file_state(paths, &name, vg.as_deref()))
+            self.blocking(move |paths, runner| file_state(paths, runner, &name, vg.as_deref()))
                 .await?
         };
         let file = match file {
@@ -1289,7 +1295,7 @@ impl Agent {
                 let drbd_state = Cell::new(false);
                 let vg_guard = vg.clone();
                 let guard = || {
-                    let status = Drbd { runner }
+                    let status = Drbd::new(runner)
                         .status(&name)
                         .map_err(|e| format!("cannot read the DRBD status: {e}"))?;
                     match &check {
@@ -1472,23 +1478,40 @@ impl Agent {
 
     async fn clean_diskless(&self, volume: &str, object: Option<&ReplicatedVolume>) -> Result<Outcome, AgentError> {
         // `remove` deletes a backing file if one is there, so the decision is
-        // not enough: the guard looks again under the volume lock.
+        // not enough: the guard looks again under the volume lock. It also
+        // checks DRBD status (invariant 3): never call `down` while the
+        // resource is Primary or has an open device.
         let name = volume.to_string();
         let vg = self.options.volume_group.clone();
-        let removed = self
+        let (removed, resource_in_use) = self
             .blocking(move |paths, runner| {
                 let vg_guard = vg.clone();
-                let guard = || match local(paths, &name, vg_guard.as_deref()) {
-                    Ok(state) if state.image => Err("a backing file has appeared since the decision".to_string()),
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(format!("cannot inspect the backing file: {e}")),
+                let in_use = std::cell::Cell::new(false);
+                let guard = || {
+                    match (Drbd::new(runner)).status(&name) {
+                        Ok(Some(status)) if status.role == Role::Primary || status.devices.iter().any(|d| d.open) => {
+                            in_use.set(true);
+                            return Err("the resource is in use (Primary or open)".to_string());
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            in_use.set(true);
+                            return Err(format!("cannot read drbd status: {e}"));
+                        }
+                    }
+                    match local(paths, runner, &name, vg_guard.as_deref()) {
+                        Ok(state) if state.image => Err("a backing file has appeared since the decision".to_string()),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(format!("cannot inspect the backing file: {e}")),
+                    }
                 };
-                Reconciler {
+                let res = Reconciler {
                     paths,
                     runner,
                     volume_group: vg,
                 }
-                .remove_checked(&name, &guard)
+                .remove_checked(&name, &guard);
+                (res, in_use.get())
             })
             .await?;
         match removed {
@@ -1502,6 +1525,10 @@ impl Agent {
                 Ok(Outcome::Progress)
             }
             Err(ReconcileError::Busy { .. }) => Ok(Outcome::Progress),
+            Err(ReconcileError::Refused { reason, .. }) if resource_in_use => {
+                log_info(volume, format!("deferring diskless cleanup: {reason}"));
+                Ok(Outcome::KeptDrbd)
+            }
             Err(ReconcileError::Refused { reason, .. }) => {
                 let refusal = if object.is_some() {
                     Refusal::ImageWithoutMembership
@@ -1532,14 +1559,14 @@ impl Agent {
             .blocking(move |paths, runner| {
                 let vg_guard = vg.clone();
                 let guard = || {
-                    match (Drbd { runner }).status(&name) {
+                    match (Drbd::new(runner)).status(&name) {
                         Ok(Some(status)) if status.role == Role::Primary || status.devices.iter().any(|d| d.open) => {
                             return Err("the resource is in use (Primary or open)".to_string());
                         }
                         Ok(_) => {}
                         Err(e) => return Err(format!("cannot read drbd status: {e}")),
                     }
-                    match local(paths, &name, vg_guard.as_deref()) {
+                    match local(paths, runner, &name, vg_guard.as_deref()) {
                         Ok(state) if state.image => Err("a backing file exists on this node".to_string()),
                         Ok(_) => Ok(()),
                         Err(e) => Err(format!("cannot inspect the backing file: {e}")),
@@ -1772,7 +1799,9 @@ impl Agent {
                             Ok(l) => l,
                             Err(e) => return Err(format!("cannot acquire volume lock: {e}")),
                         };
-                        let drbd = Drbd { runner };
+                        let conf = crate::reconcile::ensure_res_conf(paths, &name)
+                            .map_err(|e| format!("cannot write per-volume drbd config: {e}"))?;
+                        let drbd = Drbd::with_config(runner, &conf);
                         let out = drbd.adjust(&name).map_err(|e| format!("cannot adjust {name}: {e}"))?;
                         if !out.success() {
                             return Err(format!("drbdadm adjust {name} failed: {}", out.stderr));

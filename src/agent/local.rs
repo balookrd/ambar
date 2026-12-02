@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::backing::{loop_holders, lvm_device_path};
+use crate::backing::{find_lvm_volume, loop_holders, lvm_device_path};
 use crate::exec::Runner;
 use crate::model::{SpecError, valid_volume_name};
 use crate::paths::Paths;
@@ -72,22 +72,44 @@ fn names_in(dir: &Path, suffix: Option<&str>, into: &mut BTreeSet<String>) -> Re
     Ok(())
 }
 
+/// Checks whether the backing storage for `volume` exists. For sparse files
+/// checks `<volumes_dir>/<volume>.img`; for LVM checks `/dev/<vg>/<volume>`
+/// first and falls back to `lvs` so inactive logical volumes are never treated
+/// as absent.
+fn backing_exists(
+    paths: &Paths,
+    runner: &dyn Runner,
+    volume: &str,
+    volume_group: Option<&str>,
+) -> Result<bool, ReconcileError> {
+    match volume_group {
+        Some(vg) => {
+            let dev = lvm_device_path(vg, volume);
+            if exists(Path::new(&dev))? {
+                return Ok(true);
+            }
+            Ok(find_lvm_volume(runner, vg, volume)?)
+        }
+        None => exists(&paths.image(volume)),
+    }
+}
+
 /// What the node holds for `volume`. A trace is a file that ambar writes (see
 /// `local_volumes`); a resource in the kernel is not one. A path that cannot
 /// be inspected is an error, never "absent": the answer decides whether a
 /// backing file counts. If `volume_group` is specified, the backing device is
-/// checked at `/dev/{vg}/{volume}` instead of the `.img` backing file.
-pub fn local(paths: &Paths, volume: &str, volume_group: Option<&str>) -> Result<Local, ReconcileError> {
+/// checked at `/dev/{vg}/{volume}` first and via `lvs` when the device node is
+/// absent (inactive LV).
+pub fn local(
+    paths: &Paths,
+    runner: &dyn Runner,
+    volume: &str,
+    volume_group: Option<&str>,
+) -> Result<Local, ReconcileError> {
     if !valid_volume_name(volume) {
         return Err(SpecError::Name(volume.to_string()).into());
     }
-    let image = match volume_group {
-        Some(vg) => {
-            let dev = lvm_device_path(vg, volume);
-            exists(Path::new(&dev))?
-        }
-        None => exists(&paths.image(volume))?,
-    };
+    let image = backing_exists(paths, runner, volume, volume_group)?;
     let synced = exists(&paths.synced_marker(volume))?;
     let traces = exists(&paths.res_file(volume))?
         || exists(&paths.applied_res(volume))?
@@ -99,18 +121,18 @@ pub fn local(paths: &Paths, volume: &str, volume_group: Option<&str>) -> Result<
 /// it: absent, present without the ready marker (DRBD metadata was never
 /// created on it), or present with it. A path that cannot be inspected is an
 /// error, never "absent". If `volume_group` is specified, the backing device is
-/// checked at `/dev/{vg}/{volume}` instead of the `.img` backing file.
-pub fn file_state(paths: &Paths, volume: &str, volume_group: Option<&str>) -> Result<FileState, ReconcileError> {
+/// checked at `/dev/{vg}/{volume}` first and via `lvs` when the device node is
+/// absent (inactive LV).
+pub fn file_state(
+    paths: &Paths,
+    runner: &dyn Runner,
+    volume: &str,
+    volume_group: Option<&str>,
+) -> Result<FileState, ReconcileError> {
     if !valid_volume_name(volume) {
         return Err(SpecError::Name(volume.to_string()).into());
     }
-    let image = match volume_group {
-        Some(vg) => {
-            let dev = lvm_device_path(vg, volume);
-            exists(Path::new(&dev))?
-        }
-        None => exists(&paths.image(volume))?,
-    };
+    let image = backing_exists(paths, runner, volume, volume_group)?;
     let ready = exists(&paths.ready_marker(volume))?;
     Ok(match (image, ready) {
         (false, _) => FileState::Absent,

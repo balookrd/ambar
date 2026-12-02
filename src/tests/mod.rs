@@ -98,6 +98,17 @@ pub(crate) fn fake_node_with(dump_md: Output) -> FakeRunner {
     fake_node_with_dump_md(move |_| dump_md.clone())
 }
 
+/// Strips `-c <config-path>` from a recorded `drbdadm` command line so tests
+/// focused on subcommands do not have to hardcode temporary config paths.
+pub(crate) fn strip_adm_config(call: &str) -> String {
+    if let Some(rest) = call.strip_prefix("drbdadm -c ")
+        && let Some((_, tail)) = rest.split_once(' ')
+    {
+        return format!("drbdadm {tail}");
+    }
+    call.to_string()
+}
+
 /// `fake_node` whose `drbdadm dump-md` answers by whether `create-md` has
 /// run on the node before (the argument).
 pub(crate) fn fake_node_with_dump_md(dump_md: impl Fn(bool) -> Output + Send + Sync + 'static) -> FakeRunner {
@@ -105,37 +116,49 @@ pub(crate) fn fake_node_with_dump_md(dump_md: impl Fn(bool) -> Output + Send + S
     let up = Arc::new(AtomicBool::new(false));
     let skipped = Arc::new(AtomicBool::new(false));
     let created = Arc::new(AtomicBool::new(false));
-    FakeRunner::new(move |program, args| match (program, args) {
-        ("losetup", ["-j", _]) if attached.load(Ordering::SeqCst) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("losetup", ["--find", ..]) => {
-            attached.store(true, Ordering::SeqCst);
-            out(0, "/dev/loop7\n", "")
+    FakeRunner::new(move |program, args| {
+        let adm_args = if program == "drbdadm" {
+            match args {
+                ["-c", _, rest @ ..] => rest,
+                _ => args,
+            }
+        } else {
+            args
+        };
+        match (program, adm_args) {
+            ("losetup", ["-j", _]) if attached.load(Ordering::SeqCst) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
+            ("losetup", ["--find", ..]) => {
+                attached.store(true, Ordering::SeqCst);
+                out(0, "/dev/loop7\n", "")
+            }
+            ("losetup", ["-d", _]) => {
+                attached.store(false, Ordering::SeqCst);
+                out(0, "", "")
+            }
+            ("drbdadm", ["dump-md", _]) => dump_md(created.load(Ordering::SeqCst)),
+            ("drbdadm", ["create-md", ..]) => {
+                created.store(true, Ordering::SeqCst);
+                out(0, "", "")
+            }
+            ("drbdadm", ["up", _]) => {
+                up.store(true, Ordering::SeqCst);
+                out(0, "", "")
+            }
+            ("drbdadm", ["new-current-uuid", ..]) => {
+                skipped.store(true, Ordering::SeqCst);
+                out(0, "", "")
+            }
+            ("drbdsetup", ["down", _]) => {
+                up.store(false, Ordering::SeqCst);
+                out(0, "", "")
+            }
+            ("drbdsetup", _) if up.load(Ordering::SeqCst) && skipped.load(Ordering::SeqCst) => {
+                out(0, THREE_UPTODATE, "")
+            }
+            ("drbdsetup", _) if up.load(Ordering::SeqCst) => out(0, THREE_INCONSISTENT, ""),
+            ("drbdsetup", _) => out(0, "[\n]\n\n", ""),
+            _ => out(0, "", ""),
         }
-        ("losetup", ["-d", _]) => {
-            attached.store(false, Ordering::SeqCst);
-            out(0, "", "")
-        }
-        ("drbdadm", ["dump-md", _]) => dump_md(created.load(Ordering::SeqCst)),
-        ("drbdadm", ["create-md", ..]) => {
-            created.store(true, Ordering::SeqCst);
-            out(0, "", "")
-        }
-        ("drbdadm", ["up", _]) => {
-            up.store(true, Ordering::SeqCst);
-            out(0, "", "")
-        }
-        ("drbdadm", ["down", _]) => {
-            up.store(false, Ordering::SeqCst);
-            out(0, "", "")
-        }
-        ("drbdadm", ["new-current-uuid", ..]) => {
-            skipped.store(true, Ordering::SeqCst);
-            out(0, "", "")
-        }
-        ("drbdsetup", _) if up.load(Ordering::SeqCst) && skipped.load(Ordering::SeqCst) => out(0, THREE_UPTODATE, ""),
-        ("drbdsetup", _) if up.load(Ordering::SeqCst) => out(0, THREE_INCONSISTENT, ""),
-        ("drbdsetup", _) => out(0, "[\n]\n\n", ""),
-        _ => out(0, "", ""),
     })
 }
 
@@ -164,6 +187,7 @@ pub(crate) fn prepare_copy(paths: &Paths, applied: bool, synced: bool) {
 pub(crate) fn configured_node(status: Arc<Mutex<String>>) -> FakeRunner {
     FakeRunner::new(move |program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
+        ("drbdsetup", ["down", _]) => out(0, "", ""),
         ("drbdsetup", _) => out(0, &status.lock().unwrap(), ""),
         _ => out(0, "", ""),
     })

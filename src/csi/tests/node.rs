@@ -80,7 +80,10 @@ impl Sim {
     fn reply(&self, program: &str, args: &[&str]) -> Output {
         {
             let failing = self.failing.lock().unwrap();
-            let first = args.first().copied().unwrap_or("");
+            let first = match (program, args) {
+                ("drbdadm", ["-c", _, sub, ..]) => *sub,
+                _ => args.first().copied().unwrap_or(""),
+            };
             if let Some(reply) = failing
                 .get(&format!("{program} {first}"))
                 .or_else(|| failing.get(program))
@@ -89,17 +92,17 @@ impl Sim {
             }
         }
         match (program, args) {
-            ("drbdsetup", _) => out(0, &self.kernel(), ""),
-            ("drbdadm", ["up", _]) => {
-                self.up.store(true, SeqCst);
-                out(0, "", "")
-            }
-            ("drbdadm", ["down", _]) => {
+            ("drbdsetup", ["down", _]) => {
                 let object = self.volumes.object(VOLUME);
                 let entry = self.volumes.entry_of(VOLUME, &self.node).is_some();
                 let member = object.is_some_and(|o| o.spec.nodes.iter().any(|n| n.name == self.node));
                 *self.at_down.lock().unwrap() = Some((entry, member));
                 self.up.store(false, SeqCst);
+                out(0, "", "")
+            }
+            ("drbdsetup", _) => out(0, &self.kernel(), ""),
+            ("drbdadm", ["up", _] | ["-c", _, "up", _]) => {
+                self.up.store(true, SeqCst);
                 out(0, "", "")
             }
             ("blkid", _) => {
@@ -1580,7 +1583,7 @@ async fn unstage_of_a_client_unmounts_takes_the_resource_down_and_removes_the_me
     e.unstage().await.unwrap();
 
     assert!(e.sim.mounted_at(&e.staging).is_empty());
-    assert_eq!(e.calls(&["drbdadm down"]), ["drbdadm down pv1"]);
+    assert_eq!(e.calls(&["drbdsetup down"]), ["drbdsetup down pv1"]);
     assert!(!e.paths.res_file(VOLUME).exists(), "the resource file is removed");
     assert!(e.volumes.entry_of(VOLUME, NODE).is_none());
     assert!(!e.members().iter().any(|(name, _)| name == NODE), "{:?}", e.members());
@@ -1610,7 +1613,7 @@ async fn rule_f_a_failed_down_keeps_the_membership_and_the_entry() {
     let e = env();
     e.client_up().await;
     e.stage_mount();
-    e.fail("drbdadm down", 11, "Device '1000' is held open by someone");
+    e.fail("drbdsetup down", 11, "Device '1000' is held open by someone");
     let status = e.unstage().await.unwrap_err();
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert!(status.message().contains("held open"), "{}", status.message());
@@ -1955,7 +1958,7 @@ fn assert_rolled_back(e: &Env, status: &Status, code: Code, text: &str) {
     assert_eq!(e.members().len(), 3);
     assert!(e.volumes.entry_of(VOLUME, NODE).is_none());
     assert!(!e.sim.up.load(SeqCst), "the local resource was taken down");
-    assert_eq!(e.calls(&["drbdadm down"]), ["drbdadm down pv1"]);
+    assert_eq!(e.calls(&["drbdsetup down"]), ["drbdsetup down pv1"]);
     assert!(!e.paths.res_file(VOLUME).exists());
     assert!(e.sim.mounted_at(&e.staging).is_empty());
 }
@@ -2013,7 +2016,7 @@ async fn a_retriable_error_keeps_the_client_this_call_added() {
     assert_eq!(code(e.stage().await), Code::Unavailable);
     assert!(is_client(&e), "{:?}", e.members());
     assert!(e.sim.up.load(SeqCst));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
     assert!(e.volumes.entry_of(VOLUME, NODE).is_some());
     // The retry finds the node as a member and does not add it again.
     let patches = e.patches();
@@ -2029,7 +2032,7 @@ async fn a_device_that_never_becomes_usable_keeps_the_client() {
     e.sim.usable.store(false, SeqCst);
     assert_eq!(code(e.stage().await), Code::Unavailable);
     assert!(is_client(&e));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -2051,7 +2054,7 @@ async fn a_retriable_error_keeps_a_client_of_an_earlier_call() {
     assert_eq!(code(e.stage().await), Code::Unavailable);
     assert!(is_client(&e));
     assert!(e.volumes.entry_of(VOLUME, NODE).is_some());
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -2061,7 +2064,7 @@ async fn a_retriable_error_and_then_a_final_one_leave_no_client() {
     e.set_device(Dev::Ambiguous);
     assert_eq!(code(e.stage().await), Code::Unavailable);
     assert!(is_client(&e));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
     // The retry finds the node as a member (`AlreadyMember`) and ends final.
     e.set_device(Dev::Other("xfs"));
     let status = e.stage().await.unwrap_err();
@@ -2086,7 +2089,7 @@ async fn a_client_whose_volume_is_mounted_elsewhere_on_this_node_is_kept() {
     assert!(is_client(&e));
     assert!(e.volumes.entry_of(VOLUME, NODE).is_some());
     assert!(e.sim.up.load(SeqCst));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
     assert!(e.logs.lock().unwrap().is_empty());
 }
 
@@ -2115,7 +2118,7 @@ async fn the_teardown_does_nothing_when_the_staging_path_is_a_mount_of_another_s
         .await
         .unwrap();
     assert!(is_client(&e));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
     assert!(e.volumes.entry_of(VOLUME, NODE).is_some());
 }
 
@@ -2132,7 +2135,7 @@ async fn a_replica_and_a_witness_are_not_touched_by_a_failed_stage() {
         let status = e.stage().await.unwrap_err();
         assert_eq!(status.code(), Code::FailedPrecondition, "{node}");
         assert_eq!(e.volumes.object(VOLUME).unwrap().spec.nodes, before, "{node}");
-        assert!(e.calls(&["drbdadm down"]).is_empty(), "{node}");
+        assert!(e.calls(&["drbdsetup down"]).is_empty(), "{node}");
         assert_eq!(e.patches(), 0, "{node}");
         // Not even an attempt at a teardown (its refusal would be logged).
         assert!(
@@ -2152,7 +2155,7 @@ async fn a_failed_teardown_returns_the_original_error_and_keeps_the_membership()
     let e = env();
     e.volumes.put(volume_object(VOLUME, MINOR, 7000));
     e.set_device(Dev::Other("xfs"));
-    e.fail("drbdadm down", 11, "Device '1000' is held open by someone");
+    e.fail("drbdsetup down", 11, "Device '1000' is held open by someone");
     let status = e.stage().await.unwrap_err();
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert!(status.message().contains("xfs"), "{}", status.message());
@@ -2180,7 +2183,7 @@ async fn the_teardown_does_nothing_when_the_staging_path_is_mounted() {
         .await
         .unwrap();
     assert!(is_client(&e));
-    assert!(e.calls(&["drbdadm down"]).is_empty());
+    assert!(e.calls(&["drbdsetup down"]).is_empty());
     assert_eq!(e.sim.mounted_at(&e.staging).len(), 1);
 }
 

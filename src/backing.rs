@@ -363,9 +363,15 @@ pub fn find_lvm_volume(runner: &dyn Runner, vg: &str, lv_name: &str) -> Result<b
     }
 }
 
+/// Size of the head and tail regions zeroed on a freshly created LVM logical
+/// volume (4 MiB): covers ext4 primary superblock / early group descriptors at
+/// the start and DRBD 9 internal metadata at the end of the device.
+const LVM_ZERO_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Creates a new LVM logical volume in `vg` of `bytes` size via `lvcreate`.
-/// Discards or wipes the contents of the logical volume so stale filesystem or
-/// DRBD metadata does not confuse subsequent mounts or syncs.
+/// Wipes stale filesystem signatures (`wipefs -a -f`) and zeroes the head and
+/// tail regions (`blkdiscard -z`) so recycled extents cannot leak an old
+/// filesystem or confuse DRBD metadata checks.
 pub fn create_lvm_volume(runner: &dyn Runner, vg: &str, lv_name: &str, bytes: u64) -> Result<(), BackingError> {
     if !valid_volume_group_name(vg) {
         return Err(BackingError::InvalidVolumeGroup(vg.to_string()));
@@ -374,10 +380,32 @@ pub fn create_lvm_volume(runner: &dyn Runner, vg: &str, lv_name: &str, bytes: u6
         return Err(BackingError::InvalidVolumeName(lv_name.to_string()));
     }
     let size_arg = format!("{bytes}B");
-    checked(runner, "lvcreate", &["-y", "-L", &size_arg, "-n", lv_name, "--", vg])?;
+    checked(
+        runner,
+        "lvcreate",
+        &["-y", "-Zy", "-Wy", "-L", &size_arg, "-n", lv_name, "--", vg],
+    )?;
     let dev = lvm_device_path(vg, lv_name);
-    if checked_with_timeout(runner, "blkdiscard", &["--", &dev], BLKDISCARD_TIMEOUT).is_err() {
-        let _ = checked(runner, "wipefs", &["-a", "-f", "--", &dev]);
+    checked(runner, "wipefs", &["-a", "-f", "--", &dev])?;
+    if bytes <= LVM_ZERO_WINDOW_BYTES {
+        checked_with_timeout(runner, "blkdiscard", &["-z", "--", &dev], BLKDISCARD_TIMEOUT)?;
+    } else {
+        let head_len = LVM_ZERO_WINDOW_BYTES.to_string();
+        checked_with_timeout(
+            runner,
+            "blkdiscard",
+            &["-z", "-o", "0", "-l", &head_len, "--", &dev],
+            BLKDISCARD_TIMEOUT,
+        )?;
+        // Align tail offset down to 4 KiB and omit `-l` so zeroing runs to the
+        // actual PE-rounded end of the LV where DRBD stores internal metadata.
+        let tail_offset = ((bytes - LVM_ZERO_WINDOW_BYTES) & !4095u64).to_string();
+        checked_with_timeout(
+            runner,
+            "blkdiscard",
+            &["-z", "-o", &tail_offset, "--", &dev],
+            BLKDISCARD_TIMEOUT,
+        )?;
     }
     Ok(())
 }

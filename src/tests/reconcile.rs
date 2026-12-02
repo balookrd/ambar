@@ -517,16 +517,30 @@ fn turn_diskless_into_copy_from_scratch() {
     assert_eq!(
         plan(&spec(), "lima-dv-1", &obs).unwrap(),
         [
-            Action::Down,
             Action::CreateFile { bytes },
             Action::AttachLoop,
             Action::LinkDevice,
+            Action::Down,
             Action::WriteRes,
             Action::CreateMd,
             Action::MarkReady,
             Action::Up,
             Action::MarkApplied,
         ]
+    );
+}
+
+#[test]
+fn convert_while_open_is_an_error() {
+    let mut status = with_client_device("lima-dv-1", Role::Secondary);
+    status.devices[0].open = true;
+    let obs = Observed {
+        status: Some(status),
+        ..nothing_on_the_node()
+    };
+    assert_eq!(
+        plan(&spec(), "lima-dv-1", &obs),
+        Err(PlanError::ConvertWhileOpen { volume: "spike".into() })
     );
 }
 
@@ -544,9 +558,9 @@ fn turn_diskless_into_copy_with_ready_file() {
     assert_eq!(
         plan(&spec(), "lima-dv-1", &obs).unwrap(),
         [
-            Action::Down,
             Action::AttachLoop,
             Action::LinkDevice,
+            Action::Down,
             Action::WriteRes,
             Action::Up,
             Action::MarkApplied,
@@ -814,7 +828,7 @@ fn apply_creates_a_copy_then_skips_the_initial_sync_and_remove_undoes_it() {
         .calls()
         .into_iter()
         .filter(|c| !c.starts_with("drbdsetup") && !c.starts_with("losetup -j"))
-        .map(|c| c.replace(&image_arg, "<image>"))
+        .map(|c| crate::tests::strip_adm_config(&c).replace(&image_arg, "<image>"))
         .collect();
     assert_eq!(
         commands,
@@ -902,7 +916,11 @@ fn apply_refuses_to_act_on_a_file_attached_twice() {
     );
 }
 fn count(runner: &FakeRunner, prefix: &str) -> usize {
-    runner.calls().iter().filter(|c| c.starts_with(prefix)).count()
+    runner
+        .calls()
+        .iter()
+        .filter(|c| crate::tests::strip_adm_config(c).starts_with(prefix))
+        .count()
 }
 
 #[test]
@@ -960,7 +978,9 @@ fn an_adjust_without_effect_is_an_error_and_is_repeated_next_time() {
 fn node_that_rejects_adjust() -> FakeRunner {
     FakeRunner::new(|program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("drbdadm", ["adjust", _]) => out(1, "", "Failure: (162) Invalid configuration request"),
+        ("drbdadm", ["adjust", _] | ["-c", _, "adjust", _]) => {
+            out(1, "", "Failure: (162) Invalid configuration request")
+        }
         ("drbdsetup", _) => out(0, THREE_UPTODATE, ""),
         _ => out(0, "", ""),
     })
@@ -1144,7 +1164,7 @@ fn remove_deletes_nothing_when_down_fails() {
     let paths = temp_paths(&tmp);
     prepare_copy(&paths, true, true);
     let runner = FakeRunner::new(|program, args| match (program, args) {
-        ("drbdadm", ["down", _]) => out(1, "", "resource busy"),
+        ("drbdsetup", ["down", _]) => out(1, "", "resource busy"),
         ("drbdsetup", _) => out(0, THREE_UPTODATE, ""),
         _ => out(0, "", ""),
     });
@@ -1540,7 +1560,7 @@ fn a_removal_that_requires_an_absent_resource_refuses_one_that_appeared_after_th
     };
     let guard = || {
         // Stands for the status read of the agent's guard.
-        let status = Drbd { runner: &runner }.status("spike").map_err(|e| e.to_string())?;
+        let status = Drbd::new(&runner).status("spike").map_err(|e| e.to_string())?;
         assert!(status.is_none());
         Ok(())
     };
@@ -1667,7 +1687,12 @@ fn create_md_runs_only_after_dump_md_reports_no_metadata() {
         volume_group: None,
     };
     reconciler.apply(&spec(), "lima-dv-1").unwrap();
-    let md: Vec<String> = runner.calls().into_iter().filter(|c| c.contains("-md")).collect();
+    let md: Vec<String> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains("-md"))
+        .map(|c| crate::tests::strip_adm_config(&c))
+        .collect();
     assert_eq!(
         md,
         ["drbdadm dump-md spike", "drbdadm create-md --force --max-peers=7 spike"]
@@ -1750,7 +1775,12 @@ fn apply_does_not_create_the_volumes_directory() {
 // ---- the metadata decides, no marker ----
 
 fn md_calls(runner: &FakeRunner) -> Vec<String> {
-    runner.calls().into_iter().filter(|c| c.contains("-md")).collect()
+    runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains("-md"))
+        .map(|c| crate::tests::strip_adm_config(&c))
+        .collect()
 }
 
 /// Dumps recorded in experiment P10, see `src/drbd/tests/adm.rs`.
@@ -2076,17 +2106,17 @@ fn turn_diskless_into_copy_executes_down_before_create_md() {
                 attached.store(true, Ordering::SeqCst);
                 out(0, "/dev/loop7\n", "")
             }
-            ("drbdadm", ["down", "spike"]) => {
+            ("drbdsetup", ["down", "spike"]) => {
                 up.store(false, Ordering::SeqCst);
                 out(0, "", "")
             }
-            ("drbdadm", ["dump-md", "spike"]) => out(255, "", P7_NO_METADATA_STDERR),
-            ("drbdadm", ["create-md", ..]) => out(0, "", ""),
-            ("drbdadm", ["up", "spike"]) => {
+            ("drbdadm", ["dump-md", "spike"] | ["-c", _, "dump-md", "spike"]) => out(255, "", P7_NO_METADATA_STDERR),
+            ("drbdadm", ["create-md", ..] | ["-c", _, "create-md", ..]) => out(0, "", ""),
+            ("drbdadm", ["up", "spike"] | ["-c", _, "up", "spike"]) => {
                 up.store(true, Ordering::SeqCst);
                 out(0, "", "")
             }
-            ("drbdadm", ["new-current-uuid", ..]) => out(0, "", ""),
+            ("drbdadm", ["new-current-uuid", ..] | ["-c", _, "new-current-uuid", ..]) => out(0, "", ""),
             ("drbdsetup", _) if up.load(Ordering::SeqCst) && attached.load(Ordering::SeqCst) => {
                 out(0, THREE_UPTODATE, "")
             }
@@ -2110,10 +2140,10 @@ fn turn_diskless_into_copy_executes_down_before_create_md() {
     assert_eq!(
         done,
         [
-            Action::Down,
             Action::CreateFile { bytes },
             Action::AttachLoop,
             Action::LinkDevice,
+            Action::Down,
             Action::WriteRes,
             Action::CreateMd,
             Action::MarkReady,
@@ -2123,10 +2153,14 @@ fn turn_diskless_into_copy_executes_down_before_create_md() {
         ]
     );
 
-    let calls = runner.calls();
+    let calls: Vec<String> = runner
+        .calls()
+        .into_iter()
+        .map(|c| crate::tests::strip_adm_config(&c))
+        .collect();
     let down_pos = calls
         .iter()
-        .position(|c| c == "drbdadm down spike")
+        .position(|c| c == "drbdsetup down spike")
         .expect("down called");
     let dump_pos = calls
         .iter()
@@ -2162,7 +2196,10 @@ fn down_without_effect_is_an_error() {
         matches!(&err, ReconcileError::NotApplied { command: "down", volume } if volume == "spike"),
         "{err}"
     );
-    assert_eq!(runner.calls(), ["drbdadm down spike", "drbdsetup status spike --json"]);
+    assert_eq!(
+        runner.calls(),
+        ["drbdsetup down spike", "drbdsetup status spike --json"]
+    );
 }
 
 #[test]
@@ -2245,26 +2282,27 @@ fn lvm_apply_creates_lv_and_remove_deletes_it() {
                 out(5, "", "Failed to find logical volume \"k3s-vg/spike\"\n")
             }
         }
-        ("lvcreate", ["-y", "-L", _, "-n", "spike", "--", "k3s-vg"]) => {
+        ("lvcreate", ["-y", "-Zy", "-Wy", "-L", _, "-n", "spike", "--", "k3s-vg"]) => {
             lv_created_clone.store(true, Ordering::SeqCst);
             out(0, "", "")
         }
-        ("blkdiscard", ["--", "/dev/k3s-vg/spike"]) => out(0, "", ""),
+        ("wipefs", ["-a", "-f", "--", "/dev/k3s-vg/spike"]) => out(0, "", ""),
+        ("blkdiscard", ..) => out(0, "", ""),
         ("lvremove", ["-y", "--", "/dev/k3s-vg/spike"]) => {
             lv_created_clone.store(false, Ordering::SeqCst);
             out(0, "", "")
         }
-        ("drbdadm", ["dump-md", _]) => out(255, "", P7_NO_METADATA_STDERR),
-        ("drbdadm", ["create-md", ..]) => out(0, "", ""),
-        ("drbdadm", ["up", _]) => {
+        ("drbdadm", ["dump-md", _] | ["-c", _, "dump-md", _]) => out(255, "", P7_NO_METADATA_STDERR),
+        ("drbdadm", ["create-md", ..] | ["-c", _, "create-md", ..]) => out(0, "", ""),
+        ("drbdadm", ["up", _] | ["-c", _, "up", _]) => {
             up_clone.store(true, Ordering::SeqCst);
             out(0, "", "")
         }
-        ("drbdadm", ["down", _]) => {
+        ("drbdsetup", ["down", _]) => {
             up_clone.store(false, Ordering::SeqCst);
             out(0, "", "")
         }
-        ("drbdadm", ["new-current-uuid", ..]) => {
+        ("drbdadm", ["new-current-uuid", ..] | ["-c", _, "new-current-uuid", ..]) => {
             skipped_clone.store(true, Ordering::SeqCst);
             out(0, "", "")
         }
@@ -2373,4 +2411,40 @@ fn remove_cleans_up_leftover_atomic_temp_files() {
     for path in &temp_files {
         assert!(!path.exists(), "leftover temp file was not removed: {}", path.display());
     }
+}
+
+#[test]
+fn reconciler_writes_uses_and_removes_per_volume_drbd_conf() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_paths(&tmp);
+    fs::create_dir_all(&paths.volumes_dir).unwrap();
+    let runner = fake_node();
+    let reconciler = Reconciler::new(&paths, &runner);
+
+    reconciler.apply(&spec(), "lima-dv-1").unwrap();
+
+    let conf_path = paths.res_conf("spike");
+    assert!(conf_path.exists(), "per-volume .res.conf must be created");
+    let conf_text = fs::read_to_string(&conf_path).unwrap();
+    assert!(conf_text.contains("usage-count no;"), "{conf_text}");
+    assert!(
+        conf_text.contains(&format!("include \"{}\";", paths.res_file("spike").display())),
+        "{conf_text}"
+    );
+    let expected_prefix = format!("drbdadm -c {} ", conf_path.display());
+    let adm_calls: Vec<String> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("drbdadm"))
+        .collect();
+    assert!(!adm_calls.is_empty());
+    for call in &adm_calls {
+        assert!(
+            call.starts_with(&expected_prefix),
+            "every drbdadm call must use per-volume -c config: {call}"
+        );
+    }
+
+    reconciler.remove("spike").unwrap();
+    assert!(!conf_path.exists(), "per-volume .res.conf must be removed");
 }

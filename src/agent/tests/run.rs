@@ -72,10 +72,11 @@ fn kernel_json(node: &str, edit: impl FnOnce(&mut Value)) -> String {
 fn node_with_status(status: Arc<Mutex<String>>, down_clears: bool) -> FakeRunner {
     FakeRunner::new(move |program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("drbdadm", ["down", _]) if down_clears => {
+        ("drbdsetup", ["down", _]) if down_clears => {
             *status.lock().unwrap() = EMPTY_KERNEL.to_string();
             out(0, "", "")
         }
+        ("drbdsetup", ["down", _]) => out(0, "", ""),
         ("drbdsetup", _) => out(0, &status.lock().unwrap(), ""),
         _ => out(0, "", ""),
     })
@@ -138,6 +139,7 @@ fn commands(runner: &FakeRunner, prefixes: &[&str]) -> Vec<String> {
     runner
         .calls()
         .into_iter()
+        .map(|c| crate::tests::strip_adm_config(&c))
         .filter(|c| prefixes.iter().any(|p| c.starts_with(p)))
         .collect()
 }
@@ -270,7 +272,7 @@ async fn a_deleted_replica_is_removed_and_only_its_finalizer_goes() {
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
 
-    assert_eq!(commands(&e.runner, &["drbdadm down"]), ["drbdadm down spike"]);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]), ["drbdsetup down spike"]);
     assert!(!e.paths.image(VOLUME).exists());
     assert!(!e.paths.res_file(VOLUME).exists());
     assert!(e.volumes.entry_of(VOLUME, DV1).is_none(), "the status entry is removed");
@@ -301,7 +303,7 @@ async fn kept_while_primary(edit: impl FnOnce(&mut Value), expected_reason: &str
     assert_eq!(settle(VOLUME, &outcome), Some(Duration::from_secs(5)));
 
     assert!(
-        commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty(),
+        commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty(),
         "{:?}",
         e.runner.calls()
     );
@@ -381,7 +383,7 @@ async fn a_status_that_fails_under_the_lock_stops_the_deletion() {
     let outcome = e.agent.reconcile_one(VOLUME).await;
     assert_eq!(outcome.as_ref().unwrap(), &Outcome::Kept);
     assert_eq!(settle(VOLUME, &outcome), Some(Duration::from_secs(30)));
-    assert!(commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty());
+    assert!(commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty());
     assert!(e.paths.image(VOLUME).exists());
     assert_eq!(e.volumes.finalizers(VOLUME).len(), 2);
     let entry = e.volumes.entry_of(VOLUME, DV1).expect("the reason is in the status");
@@ -402,7 +404,7 @@ async fn a_failed_down_keeps_the_copy_the_finalizer_and_reports_the_error() {
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Kept);
 
-    assert_eq!(commands(&e.runner, &["drbdadm down"]).len(), 1);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]).len(), 1);
     assert!(e.paths.image(VOLUME).exists());
     assert_eq!(e.volumes.finalizers(VOLUME).len(), 2);
     let entry = e.volumes.entry_of(VOLUME, DV1).unwrap();
@@ -497,7 +499,7 @@ async fn deleting(kernel: &str, entries: &[&str], third_kind: &str) -> Env {
 
 fn assert_kept(e: &Env, mentions: &[&str]) {
     assert!(
-        commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty(),
+        commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty(),
         "{:?}",
         e.runner.calls()
     );
@@ -523,12 +525,12 @@ fn node_coming_up(after_up: String, on_up: impl Fn() + Send + Sync + 'static) ->
     let status = Arc::new(Mutex::new(EMPTY_KERNEL.to_string()));
     FakeRunner::new(move |program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("drbdadm", ["up", _]) => {
+        ("drbdadm", ["up", _] | ["-c", _, "up", _]) => {
             *status.lock().unwrap() = after_up.clone();
             on_up();
             out(0, "", "")
         }
-        ("drbdadm", ["down", _]) => {
+        ("drbdsetup", ["down", _]) => {
             *status.lock().unwrap() = EMPTY_KERNEL.to_string();
             out(0, "", "")
         }
@@ -832,7 +834,7 @@ async fn a_failed_down_with_an_exit_code_keeps_the_copy_the_finalizer_and_report
     let e = env(
         DV1,
         FakeRunner::new(move |program, args| match (program, args) {
-            ("drbdadm", ["down", _]) => out(11, "", "resource is busy"),
+            ("drbdsetup", ["down", _]) => out(11, "", "resource is busy"),
             ("drbdsetup", _) => out(0, &kernel.lock().unwrap(), ""),
             ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
             _ => out(0, "", ""),
@@ -844,7 +846,7 @@ async fn a_failed_down_with_an_exit_code_keeps_the_copy_the_finalizer_and_report
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Kept);
 
-    assert_eq!(commands(&e.runner, &["drbdadm down"]).len(), 1);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]).len(), 1);
     assert!(commands(&e.runner, &["losetup -d"]).is_empty());
     assert!(e.paths.image(VOLUME).exists());
     assert!(e.paths.res_file(VOLUME).exists());
@@ -863,7 +865,7 @@ async fn an_object_that_is_created_again_during_the_pass_keeps_its_finalizers() 
     let kernel = Arc::new(Mutex::new(kernel_json(DV1, |_| {})));
     let kernel_for_runner = kernel.clone();
     let runner = FakeRunner::new(move |program, args| match (program, args) {
-        ("drbdadm", ["down", _]) => {
+        ("drbdsetup", ["down", _]) => {
             *kernel_for_runner.lock().unwrap() = EMPTY_KERNEL.to_string();
             let mut again = spike("Done");
             again.metadata.uid = Some("uid-of-the-new-object".to_string());
@@ -911,7 +913,7 @@ async fn a_kernel_resource_with_an_applied_copy_of_ambars_is_cleaned_up() {
     let e = env(
         DV1,
         FakeRunner::new(move |program, args| match (program, args) {
-            ("drbdadm", ["down", _]) => {
+            ("drbdsetup", ["down", _]) => {
                 *status.lock().unwrap() = EMPTY_KERNEL.to_string();
                 out(0, "", "")
             }
@@ -923,7 +925,7 @@ async fn a_kernel_resource_with_an_applied_copy_of_ambars_is_cleaned_up() {
     fs::write(e.paths.applied_res(VOLUME), "resource spike {}").unwrap();
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
-    assert_eq!(commands(&e.runner, &["drbdadm down"]), ["drbdadm down spike"]);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]), ["drbdsetup down spike"]);
     assert!(!e.paths.applied_res(VOLUME).exists());
 }
 
@@ -951,7 +953,13 @@ fn secondary<'a>(a: &'a str, b: &'a str) -> [(&'a str, &'static str, &'static st
 
 fn assert_nothing_destructive_ran(e: &Env) {
     for call in e.runner.calls() {
-        for forbidden in ["create-md", "new-current-uuid", "primary", "drbdadm down", "losetup -d"] {
+        for forbidden in [
+            "create-md",
+            "new-current-uuid",
+            "primary",
+            "drbdsetup down",
+            "losetup -d",
+        ] {
             assert!(!call.contains(forbidden), "{call:?} ran: {:?}", e.runner.calls());
         }
     }
@@ -1087,7 +1095,7 @@ async fn a_ready_copy_whose_bring_up_fails_is_kept_with_the_error() {
         DV1,
         FakeRunner::new(|program, args| match (program, args) {
             ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-            ("drbdadm", ["up", _]) => out(10, "", "cannot load the drbd module"),
+            ("drbdadm", ["up", _] | ["-c", _, "up", _]) => out(10, "", "cannot load the drbd module"),
             ("drbdsetup", _) => out(0, EMPTY_KERNEL, ""),
             _ => out(0, "", ""),
         }),
@@ -1189,7 +1197,7 @@ async fn a_copy_without_data_is_kept_while_this_node_is_primary() {
             Outcome::KeptDrbd,
             "pending={pending}"
         );
-        assert!(commands(&e.runner, &["drbdadm down"]).is_empty());
+        assert!(commands(&e.runner, &["drbdsetup down"]).is_empty());
         assert!(e.paths.res_file(VOLUME).exists());
         assert_eq!(e.volumes.finalizers(VOLUME).len(), 2);
         let entry = e.volumes.entry_of(VOLUME, DV1).unwrap();
@@ -1256,7 +1264,7 @@ async fn a_ready_file_that_appears_before_the_lock_stops_the_removal() {
     e.volumes.delete(VOLUME).await.unwrap();
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Kept);
-    assert!(commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty());
+    assert!(commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty());
     assert!(e.paths.image(VOLUME).exists());
     assert!(e.paths.ready_marker(VOLUME).exists());
     assert_eq!(e.volumes.finalizers(VOLUME).len(), 2);
@@ -1296,7 +1304,7 @@ async fn a_node_that_becomes_primary_before_the_lock_keeps_a_copy_without_data()
     e.volumes.delete(VOLUME).await.unwrap();
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::KeptDrbd);
-    assert!(commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty());
+    assert!(commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty());
     assert!(e.paths.image(VOLUME).exists());
     let entry = e.volumes.entry_of(VOLUME, DV1).unwrap();
     assert!(entry.message.contains("this node is Primary"), "{}", entry.message);
@@ -1399,7 +1407,8 @@ impl Script {
                 ("losetup", ["-j", _]) => script.same_inode.lock().unwrap().clone(),
                 ("losetup", ["--find", ..]) => out(0, "/dev/loop3\n", ""),
                 ("losetup", ["-d", _]) => out(0, "", ""),
-                ("drbdadm", ["dump-md", _]) => {
+                ("drbdadm", ["dump-md", _] | ["-c", _, "dump-md", _])
+                | ("drbdmeta", [_, "v09", _, "internal", "dump-md"]) => {
                     let n = script.dump_calls.fetch_add(1, Ordering::SeqCst);
                     let reply = {
                         let answers = script.dump_md.lock().unwrap();
@@ -1408,7 +1417,7 @@ impl Script {
                     announce("dump-md", n);
                     reply
                 }
-                ("drbdadm", ["down", _]) => {
+                ("drbdsetup", ["down", _]) => {
                     *script.kernel.lock().unwrap() = EMPTY_KERNEL.to_string();
                     out(0, "", "")
                 }
@@ -1455,7 +1464,7 @@ async fn deleting_with(backing: Backing, script: &Script, entries: &[&str]) -> E
 
 fn assert_copy_kept(e: &Env, reason: &str) {
     assert!(
-        commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty(),
+        commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty(),
         "{:?}",
         e.runner.calls()
     );
@@ -1605,7 +1614,7 @@ async fn a_pending_file_under_a_configured_resource_is_deleted_by_the_peer_check
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
     assert_copy_removed(&e);
-    assert_eq!(commands(&e.runner, &["drbdadm down"]), ["drbdadm down spike"]);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]), ["drbdsetup down spike"]);
     assert!(commands(&e.runner, &["drbdadm dump-md"]).is_empty());
 }
 
@@ -1627,7 +1636,7 @@ async fn a_missing_file_under_a_configured_resource_is_deleted_by_the_peer_check
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
     assert_copy_removed(&e);
-    assert_eq!(commands(&e.runner, &["drbdadm down"]), ["drbdadm down spike"]);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]), ["drbdsetup down spike"]);
 }
 
 #[tokio::test]
@@ -1808,7 +1817,7 @@ async fn a_pending_file_whose_loop_is_matched_by_name_only_while_the_image_goes_
     assert!(entry.message.contains("by its name"), "{}", entry.message);
     assert!(commands(&e.runner, &["drbdadm dump-md"]).is_empty());
     assert_eq!(script.dump_calls.load(Ordering::SeqCst), 0);
-    assert!(commands(&e.runner, &["drbdadm down", "losetup -d"]).is_empty());
+    assert!(commands(&e.runner, &["drbdsetup down", "losetup -d"]).is_empty());
 }
 
 #[tokio::test]
@@ -2003,7 +2012,7 @@ async fn a_missing_file_held_by_a_loop_device_is_detached_when_the_peer_checks_p
 
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
     assert_copy_removed(&e);
-    assert_eq!(commands(&e.runner, &["drbdadm down"]), ["drbdadm down spike"]);
+    assert_eq!(commands(&e.runner, &["drbdsetup down"]), ["drbdsetup down spike"]);
     assert_eq!(commands(&e.runner, &["losetup -d"]), ["losetup -d /dev/loop7"]);
     assert!(fs::symlink_metadata(e.paths.device_link(VOLUME)).is_err());
     assert!(!e.paths.ready_marker(VOLUME).exists());
@@ -2898,7 +2907,9 @@ async fn shutdown_waits_for_the_pass_in_progress() {
     let e = env(
         DV1,
         FakeRunner::new(move |program, args| {
-            if program == "drbdadm" && args.first() == Some(&"up") {
+            let is_up = program == "drbdadm"
+                && (args.first() == Some(&"up") || (args.first() == Some(&"-c") && args.get(2) == Some(&"up")));
+            if is_up {
                 started_tx.lock().unwrap().send(()).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
             }
@@ -3123,7 +3134,7 @@ async fn retire_replica_settled_resource_proceeds_in_order() {
     assert!(!current_nodes.iter().any(|n| n.name == DV1));
 
     // Verify order of calls
-    assert!(e.runner.calls().iter().any(|c| c.starts_with("drbdadm down")));
+    assert!(e.runner.calls().iter().any(|c| c.starts_with("drbdsetup down")));
     let calls = e.volumes.calls();
     let status_pos = calls
         .iter()
@@ -3141,7 +3152,7 @@ async fn retire_replica_applies_when_member_is_missing_before_retire_reasons() {
     let kernel_for_adjust = kernel.clone();
     let runner = FakeRunner::new(move |program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("drbdadm", ["adjust", _]) => {
+        ("drbdadm", ["adjust", _] | ["-c", _, "adjust", _]) => {
             let mut all: Value = serde_json::from_str(&kernel_for_adjust.lock().unwrap()).unwrap();
             let mut conn = all[0]["connections"][0].clone();
             conn["name"] = json!("dv-4");
@@ -3170,7 +3181,12 @@ async fn retire_replica_applies_when_member_is_missing_before_retire_reasons() {
     assert!(e.volumes.finalizers(VOLUME).contains(&replica_finalizer(DV1)));
     let current_nodes = e.volumes.object(VOLUME).unwrap().spec.nodes;
     assert!(current_nodes.iter().any(|n| n.name == DV1));
-    assert!(e.runner.calls().iter().any(|c| c.starts_with("drbdadm adjust")));
+    assert!(
+        e.runner
+            .calls()
+            .iter()
+            .any(|c| crate::tests::strip_adm_config(c).starts_with("drbdadm adjust"))
+    );
 }
 
 #[tokio::test]
@@ -3242,7 +3258,12 @@ async fn retire_replica_brings_up_ready_file_when_unconfigured() {
     assert_eq!(e.agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
     assert!(e.paths.image(VOLUME).exists());
     assert!(e.volumes.finalizers(VOLUME).contains(&replica_finalizer(DV1)));
-    assert!(e.runner.calls().iter().any(|c| c.starts_with("drbdadm up")));
+    assert!(
+        e.runner
+            .calls()
+            .iter()
+            .any(|c| crate::tests::strip_adm_config(c).starts_with("drbdadm up"))
+    );
 }
 
 #[tokio::test]
@@ -3301,7 +3322,7 @@ async fn retire_replica_conflict_on_replace_members_yields_progress() {
     let kernel_for_runner = kernel.clone();
     let runner = FakeRunner::new(move |program, args| match (program, args) {
         ("losetup", ["-j", _]) => out(0, "/dev/loop7: [0048]:131 (image)\n", ""),
-        ("drbdadm", ["down", _]) => {
+        ("drbdsetup", ["down", _]) => {
             *kernel_for_runner.lock().unwrap() = EMPTY_KERNEL.to_string();
             let mut obj = hook_volumes.object(VOLUME).unwrap();
             obj.spec.nodes[0].node_id = 99;
@@ -4288,19 +4309,25 @@ async fn prove_pending_metadata_uses_real_minor_and_runs_under_flock() {
     let _ = fs::remove_file(paths.device_link(VOLUME));
     let _ = fs::remove_file(paths.res_file(VOLUME));
 
-    let observed_res = Arc::new(Mutex::new(None::<String>));
+    let observed_args = Arc::new(Mutex::new(None::<Vec<String>>));
     let observed_busy = Arc::new(Mutex::new(None::<bool>));
     let runner = Arc::new(FakeRunner::new({
         let paths = paths.clone();
-        let observed_res = observed_res.clone();
+        let observed_args = observed_args.clone();
         let observed_busy = observed_busy.clone();
         move |program, args| match (program, args) {
             ("drbdsetup", _) => out(0, EMPTY_KERNEL, ""),
             ("losetup", ["--list", ..]) => out(0, "", ""),
             ("losetup", ["--find", ..]) => out(0, "/dev/loop3\n", ""),
             ("losetup", ["-d", _]) => out(0, "", ""),
-            ("drbdadm", ["dump-md", _]) => {
-                *observed_res.lock().unwrap() = Some(fs::read_to_string(paths.res_file(VOLUME)).unwrap());
+            ("drbdmeta", _) => {
+                // Must NOT write a temporary .res under /etc/drbd.d or alter /dev/ambar.
+                assert!(!paths.res_file(VOLUME).exists(), "no temporary .res must be created");
+                assert!(
+                    !paths.device_link(VOLUME).exists(),
+                    "no temporary device link must be created"
+                );
+                *observed_args.lock().unwrap() = Some(args.iter().map(|s| s.to_string()).collect());
                 let no_op = FakeRunner::new(|_, _| out(0, "", ""));
                 let busy = matches!(
                     Reconciler::new(&paths, &no_op).lock_volume(VOLUME),
@@ -4333,17 +4360,18 @@ async fn prove_pending_metadata_uses_real_minor_and_runs_under_flock() {
     });
 
     assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Kept);
-    let res_text = observed_res.lock().unwrap().clone().expect("dump-md must be called");
-    assert!(
-        res_text.contains("device /dev/drbd1000;"),
-        "dummy .res must use spec.minor 1000, got:\n{res_text}"
+    let args = observed_args.lock().unwrap().clone().expect("drbdmeta must be called");
+    assert_eq!(
+        args,
+        ["1000", "v09", "/dev/loop3", "internal", "dump-md"],
+        "drbdmeta must inspect /dev/loop3 directly using spec.minor 1000"
     );
     assert_eq!(
         *observed_busy.lock().unwrap(),
         Some(true),
         "prove_pending_metadata must run under volume flock"
     );
-    assert!(!paths.res_file(VOLUME).exists(), "temporary .res must be cleaned up");
+    assert!(!paths.res_file(VOLUME).exists(), "no .res must remain");
     assert!(
         !paths.res_file(VOLUME).with_file_name(".spike.res.tmp").exists(),
         "temporary .res.tmp must not remain"
@@ -4476,4 +4504,209 @@ async fn finish_retire_retries_replace_members_on_conflict() {
     assert_eq!(volumes.replace_calls.load(Ordering::SeqCst), 2);
     let current_nodes = inner.object(VOLUME).unwrap().spec.nodes;
     assert!(!current_nodes.iter().any(|n| n.name == DV1));
+}
+
+#[tokio::test]
+async fn clean_diskless_refuses_to_remove_inactive_lvm_volume() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_paths(&tmp);
+    fs::create_dir_all(&paths.volumes_dir).unwrap();
+    fs::create_dir_all(&paths.res_dir).unwrap();
+    fs::write(paths.res_file(VOLUME), "resource spike {}").unwrap();
+
+    // Device node /dev/k3s-vg/spike does not exist (inactive LV), but `lvs` finds it.
+    let runner = Arc::new(FakeRunner::new(|program, args| match (program, args) {
+        ("lvs", _) => out(0, "spike\n", ""),
+        ("drbdsetup", _) => out(0, EMPTY_KERNEL, ""),
+        _ => out(0, "", ""),
+    }));
+    let agent = Arc::new(Agent {
+        node: DV1.to_string(),
+        paths,
+        runner: runner.clone(),
+        volumes: Arc::new(FakeVolumes::default()),
+        locks: VolumeLocks::default(),
+        ready: Arc::new(AtomicBool::new(false)),
+        options: AgentOptions {
+            volume_group: Some("k3s-vg".to_string()),
+            ..Default::default()
+        },
+        metrics: Default::default(),
+        is_tainted: Arc::new(AtomicBool::new(false)),
+        staging: Default::default(),
+    });
+
+    assert_eq!(
+        agent.reconcile_one(VOLUME).await.unwrap(),
+        Outcome::Refused(Refusal::OrphanImage)
+    );
+    assert!(
+        commands(&runner, &["lvremove"]).is_empty(),
+        "lvremove must never run for an inactive LV: {:?}",
+        runner.calls()
+    );
+}
+
+#[tokio::test]
+async fn clean_diskless_defers_when_resource_is_open_or_primary() {
+    let open_secondary = kernel_json(DV1, |status| {
+        status["role"] = json!("Secondary");
+        status["devices"][0]["open"] = json!(true);
+    });
+    let runner = Arc::new(FakeRunner::new(move |program, args| match (program, args) {
+        ("drbdsetup", ["status", ..]) => out(0, &open_secondary, ""),
+        _ => out(0, "", ""),
+    }));
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_paths(&tmp);
+    fs::create_dir_all(&paths.volumes_dir).unwrap();
+    fs::create_dir_all(&paths.res_dir).unwrap();
+    fs::write(paths.res_file(VOLUME), "resource spike {}").unwrap();
+
+    let agent = Arc::new(Agent {
+        node: DV1.to_string(),
+        paths,
+        runner: runner.clone(),
+        volumes: Arc::new(FakeVolumes::default()),
+        locks: VolumeLocks::default(),
+        ready: Arc::new(AtomicBool::new(false)),
+        options: Default::default(),
+        metrics: Default::default(),
+        is_tainted: Arc::new(AtomicBool::new(false)),
+        staging: Default::default(),
+    });
+
+    assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::KeptDrbd);
+    assert!(
+        commands(&runner, &["drbdsetup down"]).is_empty(),
+        "down must never run while resource is open: {:?}",
+        runner.calls()
+    );
+}
+
+#[tokio::test]
+async fn reconcile_one_and_destructive_cached_pass_read_live_object() {
+    struct StaleCacheVolumes {
+        inner: Arc<FakeVolumes>,
+    }
+
+    #[async_trait]
+    impl Volumes for StaleCacheVolumes {
+        async fn get(&self, name: &str) -> Result<Option<ReplicatedVolume>, ApiError> {
+            self.inner.get(name).await
+        }
+        async fn get_cached(&self, _name: &str) -> Result<Option<ReplicatedVolume>, ApiError> {
+            // Simulate a lagging reflector cache that does not see the object yet.
+            Ok(None)
+        }
+        async fn list(&self) -> Result<Vec<ReplicatedVolume>, ApiError> {
+            self.inner.list().await
+        }
+        async fn list_fresh(&self) -> Result<Vec<ReplicatedVolume>, ApiError> {
+            self.inner.list_fresh().await
+        }
+        async fn create(&self, volume: &ReplicatedVolume) -> Result<crate::agent::kube::Created, ApiError> {
+            self.inner.create(volume).await
+        }
+        async fn delete(&self, name: &str) -> Result<(), ApiError> {
+            self.inner.delete(name).await
+        }
+        async fn delete_exact(&self, name: &str, uid: &str) -> Result<(), ApiError> {
+            self.inner.delete_exact(name, uid).await
+        }
+        async fn remove_finalizer(&self, name: &str, uid: &str, finalizer: &str) -> Result<bool, ApiError> {
+            self.inner.remove_finalizer(name, uid, finalizer).await
+        }
+        async fn mark_initial_sync_done(&self, name: &str, uid: &str) -> Result<bool, ApiError> {
+            self.inner.mark_initial_sync_done(name, uid).await
+        }
+        async fn mark_formatted(&self, name: &str, uid: &str) -> Result<bool, ApiError> {
+            self.inner.mark_formatted(name, uid).await
+        }
+        async fn replace_members(
+            &self,
+            name: &str,
+            uid: &str,
+            expected: &[MemberNode],
+            members: &[MemberNode],
+        ) -> Result<bool, ApiError> {
+            self.inner.replace_members(name, uid, expected, members).await
+        }
+        async fn edit_members(
+            &self,
+            name: &str,
+            uid: &str,
+            expected: &[MemberNode],
+            edit: &crate::replicas::Edit,
+        ) -> Result<bool, ApiError> {
+            self.inner.edit_members(name, uid, expected, edit).await
+        }
+        async fn apply_node_status(&self, name: &str, node: &str, entry: Option<&NodeStatus>) -> Result<(), ApiError> {
+            self.inner.apply_node_status(name, node, entry).await
+        }
+        async fn remove_node_entry(&self, name: &str, uid: &str, node: &str) -> Result<bool, ApiError> {
+            self.inner.remove_node_entry(name, uid, node).await
+        }
+        async fn ensure_node_taint(&self, node: &str, key: &str, effect: &str) -> Result<bool, ApiError> {
+            self.inner.ensure_node_taint(node, key, effect).await
+        }
+        async fn remove_node_taint(&self, node: &str, key: &str, effect: &str) -> Result<bool, ApiError> {
+            self.inner.remove_node_taint(node, key, effect).await
+        }
+        async fn delete_node_pods_for_volume(
+            &self,
+            node: &str,
+            volume: &str,
+            mounted_uids: &[String],
+        ) -> Result<Vec<String>, ApiError> {
+            self.inner.delete_node_pods_for_volume(node, volume, mounted_uids).await
+        }
+        async fn has_node_pods_for_volume(
+            &self,
+            node: &str,
+            volume: &str,
+            mounted_uids: &[String],
+        ) -> Result<bool, ApiError> {
+            self.inner.has_node_pods_for_volume(node, volume, mounted_uids).await
+        }
+        fn watch(&self) -> futures_util::stream::BoxStream<'static, Result<String, ApiError>> {
+            self.inner.watch()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_paths(&tmp);
+    fs::create_dir_all(&paths.volumes_dir).unwrap();
+    fs::create_dir_all(&paths.res_dir).unwrap();
+    let inner = Arc::new(FakeVolumes::default());
+    inner.put(spike("Skip"));
+
+    let runner = Arc::new(fake_node());
+    let agent = Arc::new(Agent {
+        node: DV1.to_string(),
+        paths: paths.clone(),
+        runner: runner.clone(),
+        volumes: Arc::new(StaleCacheVolumes { inner }),
+        locks: VolumeLocks::default(),
+        ready: Arc::new(AtomicBool::new(false)),
+        options: Default::default(),
+        metrics: Default::default(),
+        is_tainted: Arc::new(AtomicBool::new(false)),
+        staging: Default::default(),
+    });
+
+    // 1. CSI path (`reconcile_one`) must read live and apply the volume despite empty cache.
+    assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
+    assert!(paths.res_file(VOLUME).exists());
+
+    // 2. Background path (`try_reconcile_one`) with stale cache sees `None` + traces -> CleanDiskless,
+    //    re-reads live object, sees DV1 is a member, and must NOT tear down the volume.
+    let outcome = agent.try_reconcile_one(VOLUME, None).await.unwrap();
+    assert_ne!(outcome, Some(Outcome::Gone));
+    assert!(
+        commands(&runner, &["drbdsetup down"]).is_empty(),
+        "stale cache must never trigger CleanDiskless down: {:?}",
+        runner.calls()
+    );
+    assert!(paths.res_file(VOLUME).exists());
 }

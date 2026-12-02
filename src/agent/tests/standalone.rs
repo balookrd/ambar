@@ -126,7 +126,7 @@ fn forget_clears_standalone_state() {
 #[test]
 fn handle_standalone_executes_drbd_adjust() {
     let runner = crate::tests::FakeRunner::new(|_, _| crate::tests::out(0, "", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     let mut tracker = StandaloneTracker::new(3, Duration::from_secs(5));
     let res = resource("v1", Role::Secondary, &[ConnectionState::StandAlone]);
 
@@ -143,7 +143,7 @@ fn handle_standalone_executes_drbd_adjust() {
 #[test]
 fn handle_standalone_rejects_invalid_volume_name() {
     let runner = crate::tests::FakeRunner::new(|_, _| crate::tests::out(0, "", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     let mut tracker = StandaloneTracker::new(3, Duration::from_secs(5));
     let res = resource("../evil", Role::Secondary, &[ConnectionState::StandAlone]);
 

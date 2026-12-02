@@ -348,7 +348,7 @@ fn unmount_runs_umount_for_a_mount_point() {
 #[test]
 fn mkfs_runs_quiet_without_discard_and_lazy_init() {
     with_mounter(MOUNTINFO, 0, |m, r| {
-        m.mkfs_ext4(Path::new(DEV)).unwrap();
+        m.mkfs_ext4(Path::new(DEV), 1 << 30).unwrap();
         assert_eq!(
             r.calls(),
             vec!["mkfs.ext4 -q -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/drbd1009"]
@@ -691,4 +691,44 @@ fn a_missing_mountinfo_is_an_error_for_mount_device_and_bind() {
     let err = mounter.bind(Path::new("/s"), Path::new("/x"), false).unwrap_err();
     assert!(matches!(err, MountError::Io { .. }));
     assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn mkfs_ext4_scales_timeout_and_classifies_timeout_as_retriable() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::exec::Runner;
+    use crate::mount::mkfs_timeout;
+
+    assert_eq!(mkfs_timeout(1 << 30), Duration::from_secs(122));
+    assert_eq!(mkfs_timeout(500 << 30), Duration::from_secs(1120));
+
+    struct TimeoutRunner {
+        seen: Mutex<Option<Duration>>,
+    }
+
+    impl Runner for TimeoutRunner {
+        fn run(&self, _: &str, _: &[&str]) -> io::Result<Output> {
+            panic!("mkfs_ext4 must call run_with_timeout");
+        }
+
+        fn run_with_timeout(&self, _: &str, _: &[&str], timeout: Duration) -> io::Result<Output> {
+            *self.seen.lock().unwrap() = Some(timeout);
+            Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let info = dir.path().join("mountinfo");
+    let runner = TimeoutRunner { seen: Mutex::new(None) };
+    let mounter = Mounter {
+        runner: &runner,
+        mountinfo: &info,
+        allow_regular_files: true,
+    };
+    let err = mounter.mkfs_ext4(Path::new(DEV), 250 << 30).unwrap_err();
+    assert!(matches!(err, MountError::TimedOut { .. }), "{err:?}");
+    assert_eq!(*runner.seen.lock().unwrap(), Some(Duration::from_secs(620)));
+    assert_eq!(crate::csi::node::mount_status(err).code(), tonic::Code::Unavailable);
 }

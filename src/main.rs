@@ -283,7 +283,7 @@ fn status_of(runner: &SystemRunner, name: &str) -> Result<Option<ResourceStatus>
     if !valid_volume_name(name) {
         return Err(SpecError::Name(name.to_string()).into());
     }
-    Ok(Drbd { runner }.status(name)?)
+    Ok(Drbd::new(runner).status(name)?)
 }
 
 fn read_trimmed(path: &Path) -> Result<String> {

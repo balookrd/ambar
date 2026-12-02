@@ -163,6 +163,11 @@ pub enum PlanError {
     )]
     ConvertWhilePrimary { volume: String },
     #[error(
+        "volume {volume:?}: this node becomes a Replica but the device is open; the copy is created after the device \
+         is closed here"
+    )]
+    ConvertWhileOpen { volume: String },
+    #[error(
         "volume {volume:?}: the backing file is missing or has no ready marker, but the resource is configured in the \
          kernel; metadata is never created under a configured resource. Check `drbdsetup status {volume}` and take the \
          resource down with `drbdadm down {volume}` before the next apply"
@@ -231,6 +236,11 @@ pub fn plan(spec: &VolumeSpec, node_name: &str, obs: &Observed) -> Result<Vec<Ac
                 volume: spec.name.clone(),
             });
         }
+        if obs.status.as_ref().is_some_and(|s| s.devices.iter().any(|d| d.open)) {
+            return Err(PlanError::ConvertWhileOpen {
+                volume: spec.name.clone(),
+            });
+        }
     } else if node.diskful && obs.file != FileState::Ready && obs.status.is_some() {
         return Err(PlanError::UninitialisedFileWithLiveResource {
             volume: spec.name.clone(),
@@ -238,9 +248,6 @@ pub fn plan(spec: &VolumeSpec, node_name: &str, obs: &Observed) -> Result<Vec<Ac
     }
 
     let mut actions = Vec::new();
-    if node.diskful && is_client {
-        actions.push(Action::Down);
-    }
 
     if node.diskful {
         if obs.stale_markers {
@@ -256,6 +263,11 @@ pub fn plan(spec: &VolumeSpec, node_name: &str, obs: &Observed) -> Result<Vec<Ac
         if obs.loop_device.is_none() || obs.link_target != obs.loop_device {
             actions.push(Action::LinkDevice);
         }
+    }
+    if node.diskful && is_client {
+        // Take the client resource down only after the backing storage is ready,
+        // so a failing CreateFile/AttachLoop never drops a Witness out of quorum.
+        actions.push(Action::Down);
     }
     if !obs.res_matches {
         actions.push(Action::WriteRes);
@@ -409,7 +421,7 @@ impl<'a> Reconciler<'a> {
             }
         }
         if status_dirty {
-            last_status = Drbd { runner: self.runner }.status(&spec.name)?;
+            last_status = Drbd::new(self.runner).status(&spec.name)?;
         }
         Ok((done, last_status))
     }
@@ -461,7 +473,7 @@ impl<'a> Reconciler<'a> {
         };
         let rendered = self.rendered(spec);
         let same_text = |path: PathBuf| fs::read_to_string(path).is_ok_and(|on_disk| on_disk == rendered);
-        let status = Drbd { runner: self.runner }.status(volume)?;
+        let status = Drbd::new(self.runner).status(volume)?;
 
         Ok(Observed {
             file,
@@ -483,7 +495,7 @@ impl<'a> Reconciler<'a> {
         loop_device: &mut Option<String>,
     ) -> Result<(), ReconcileError> {
         let volume = spec.name.as_str();
-        let drbd = Drbd { runner: self.runner };
+        let drbd = Drbd::new(self.runner);
         let not_applied = |command| ReconcileError::NotApplied {
             command,
             volume: volume.to_string(),
@@ -539,9 +551,12 @@ impl<'a> Reconciler<'a> {
                     path: self.paths.res_dir.display().to_string(),
                     source,
                 })?;
-                write_atomically(&self.paths.res_file(volume), &self.rendered(spec))?
+                write_atomically(&self.paths.res_file(volume), &self.rendered(spec))?;
+                ensure_res_conf(self.paths, volume)?;
             }
             Action::CreateMd => {
+                let conf = ensure_res_conf(self.paths, volume)?;
+                let drbd = Drbd::with_config(self.runner, &conf);
                 // The file has no ready marker, but it may still hold
                 // metadata of a copy (a marker lost, a file restored, metadata
                 // written by something else): `create-md --force` would
@@ -565,12 +580,16 @@ impl<'a> Reconciler<'a> {
             }
             Action::MarkReady => write_atomically(&self.paths.ready_marker(volume), "")?,
             Action::Up => {
+                let conf = ensure_res_conf(self.paths, volume)?;
+                let drbd = Drbd::with_config(self.runner, &conf);
                 drbd.up(volume)?;
                 if drbd.status(volume)?.is_none() {
                     return Err(not_applied("up"));
                 }
             }
             Action::Adjust => {
+                let conf = ensure_res_conf(self.paths, volume)?;
+                let drbd = Drbd::with_config(self.runner, &conf);
                 // A zero code is necessary, not sufficient: the kernel can
                 // reject a change the status does not show (address, port,
                 // protocol, quorum options) and leave the connections as they
@@ -584,7 +603,10 @@ impl<'a> Reconciler<'a> {
                 }
             }
             Action::MarkApplied => write_atomically(&self.paths.applied_res(volume), &self.rendered(spec))?,
-            Action::SkipInitialSync => drbd.skip_initial_sync(volume)?,
+            Action::SkipInitialSync => {
+                let conf = ensure_res_conf(self.paths, volume)?;
+                Drbd::with_config(self.runner, &conf).skip_initial_sync(volume)?;
+            }
             Action::MarkSynced => write_atomically(&self.paths.synced_marker(volume), "")?,
         }
         Ok(())
@@ -648,7 +670,7 @@ impl<'a> Reconciler<'a> {
             reason,
         })?;
         let mut steps = Vec::new();
-        let drbd = Drbd { runner: self.runner };
+        let drbd = Drbd::new(self.runner);
         if drbd.status(volume)?.is_some() {
             if must_be_unconfigured {
                 return Err(ReconcileError::Refused {
@@ -729,6 +751,8 @@ impl<'a> Reconciler<'a> {
         }
         remove_if_present(&temp_path(&self.paths.device_link(volume)))?;
         remove_if_present(&temp_path(&self.paths.res_file(volume)))?;
+        remove_if_present(&self.paths.res_conf(volume))?;
+        remove_if_present(&temp_path(&self.paths.res_conf(volume)))?;
         remove_if_present(&temp_path(&self.paths.applied_res(volume)))?;
         if exists(&self.paths.res_dir)? {
             sync_dir(&self.paths.res_dir)?;
@@ -822,6 +846,29 @@ fn still_linked(file: &File, path: &Path) -> io::Result<bool> {
 /// power loss. The directory of `path` must exist; it is never created here
 /// (`Action::WriteRes` creates the resource directory itself, the volumes
 /// directory is never created).
+/// Writes `<res_dir>/<volume>.res.conf` if absent or stale. This per-volume
+/// wrapper passes `global { usage-count no; }` and includes only
+/// `<res_dir>/<volume>.res`, isolating `drbdadm -c` from any broken or
+/// conflicting `.res` file of another volume.
+pub fn ensure_res_conf(paths: &Paths, volume: &str) -> Result<PathBuf, ReconcileError> {
+    let conf_path = paths.res_conf(volume);
+    let res_path = paths.res_file(volume);
+    let expected = format!(
+        "global {{\n    usage-count no;\n}}\ninclude \"{}\";\n",
+        res_path.display()
+    );
+    if fs::read_to_string(&conf_path).is_ok_and(|on_disk| on_disk == expected) {
+        return Ok(conf_path);
+    }
+    fs::create_dir_all(&paths.res_dir).map_err(|source| ReconcileError::Io {
+        action: "create directory",
+        path: paths.res_dir.display().to_string(),
+        source,
+    })?;
+    write_atomically(&conf_path, &expected)?;
+    Ok(conf_path)
+}
+
 pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), ReconcileError> {
     let io_err = |action, source| ReconcileError::Io {
         action,

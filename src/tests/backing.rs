@@ -495,8 +495,22 @@ fn has_any_loop_reference_finds_unconfirmed_and_ignores_absent() {
 fn test_lvm_create_and_remove() {
     let runner = FakeRunner::new(|program, args| match (program, args) {
         ("lvs", ["--noheadings", "-o", "lv_name", "--", "/dev/k3s-vg/pvc-test"]) => out(0, "pvc-test\n", ""),
-        ("lvcreate", ["-y", "-L", "1073741824B", "-n", "pvc-test", "--", "k3s-vg"]) => out(0, "", ""),
-        ("blkdiscard", ["--", "/dev/k3s-vg/pvc-test"]) => out(0, "", ""),
+        (
+            "lvcreate",
+            [
+                "-y",
+                "-Zy",
+                "-Wy",
+                "-L",
+                "1073741824B",
+                "-n",
+                "pvc-test",
+                "--",
+                "k3s-vg",
+            ],
+        ) => out(0, "", ""),
+        ("wipefs", ["-a", "-f", "--", "/dev/k3s-vg/pvc-test"]) => out(0, "", ""),
+        ("blkdiscard", ..) => out(0, "", ""),
         ("lvremove", ["-y", "--", "/dev/k3s-vg/pvc-test"]) => out(0, "", ""),
         _ => out(1, "", "unexpected"),
     });
@@ -508,8 +522,10 @@ fn test_lvm_create_and_remove() {
         runner.calls(),
         [
             "lvs --noheadings -o lv_name -- /dev/k3s-vg/pvc-test",
-            "lvcreate -y -L 1073741824B -n pvc-test -- k3s-vg",
-            "blkdiscard -- /dev/k3s-vg/pvc-test",
+            "lvcreate -y -Zy -Wy -L 1073741824B -n pvc-test -- k3s-vg",
+            "wipefs -a -f -- /dev/k3s-vg/pvc-test",
+            "blkdiscard -z -o 0 -l 4194304 -- /dev/k3s-vg/pvc-test",
+            "blkdiscard -z -o 1069547520 -- /dev/k3s-vg/pvc-test",
             "blkdiscard -- /dev/k3s-vg/pvc-test",
             "lvremove -y -- /dev/k3s-vg/pvc-test"
         ]
@@ -517,25 +533,21 @@ fn test_lvm_create_and_remove() {
 }
 
 #[test]
-fn test_lvm_create_fallback_to_wipefs_when_blkdiscard_fails() {
+fn test_lvm_create_small_volume_zeroes_whole_device() {
     let runner = FakeRunner::new(|program, args| match (program, args) {
-        ("lvcreate", ["-y", "-L", "1073741824B", "-n", "pvc-test", "--", "k3s-vg"]) => out(0, "", ""),
-        ("blkdiscard", ["--", "/dev/k3s-vg/pvc-test"]) => out(
-            1,
-            "",
-            "blkdiscard: /dev/k3s-vg/pvc-test: BLKDISCARD ioctl failed: Operation not supported\n",
-        ),
-        ("wipefs", ["-a", "-f", "--", "/dev/k3s-vg/pvc-test"]) => out(0, "", ""),
+        ("lvcreate", ["-y", "-Zy", "-Wy", "-L", "4194304B", "-n", "pvc-small", "--", "k3s-vg"]) => out(0, "", ""),
+        ("wipefs", ["-a", "-f", "--", "/dev/k3s-vg/pvc-small"]) => out(0, "", ""),
+        ("blkdiscard", ["-z", "--", "/dev/k3s-vg/pvc-small"]) => out(0, "", ""),
         _ => out(1, "", "unexpected"),
     });
 
-    crate::backing::create_lvm_volume(&runner, "k3s-vg", "pvc-test", 1073741824).unwrap();
+    crate::backing::create_lvm_volume(&runner, "k3s-vg", "pvc-small", 4 * 1024 * 1024).unwrap();
     assert_eq!(
         runner.calls(),
         [
-            "lvcreate -y -L 1073741824B -n pvc-test -- k3s-vg",
-            "blkdiscard -- /dev/k3s-vg/pvc-test",
-            "wipefs -a -f -- /dev/k3s-vg/pvc-test"
+            "lvcreate -y -Zy -Wy -L 4194304B -n pvc-small -- k3s-vg",
+            "wipefs -a -f -- /dev/k3s-vg/pvc-small",
+            "blkdiscard -z -- /dev/k3s-vg/pvc-small",
         ]
     );
 }
@@ -623,9 +635,17 @@ fn lvm_blkdiscard_uses_dedicated_15s_timeout() {
     assert_eq!(
         runner.calls(),
         [
-            ("lvcreate -y -L 1073741824B -n pvc-test -- k3s-vg".to_string(), None),
             (
-                "blkdiscard -- /dev/k3s-vg/pvc-test".to_string(),
+                "lvcreate -y -Zy -Wy -L 1073741824B -n pvc-test -- k3s-vg".to_string(),
+                None
+            ),
+            ("wipefs -a -f -- /dev/k3s-vg/pvc-test".to_string(), None),
+            (
+                "blkdiscard -z -o 0 -l 4194304 -- /dev/k3s-vg/pvc-test".to_string(),
+                Some(BLKDISCARD_TIMEOUT)
+            ),
+            (
+                "blkdiscard -z -o 1069547520 -- /dev/k3s-vg/pvc-test".to_string(),
                 Some(BLKDISCARD_TIMEOUT)
             ),
             (
@@ -635,4 +655,31 @@ fn lvm_blkdiscard_uses_dedicated_15s_timeout() {
             ("lvremove -y -- /dev/k3s-vg/pvc-test".to_string(), None),
         ]
     );
+}
+
+#[test]
+fn create_lvm_volume_propagates_wipefs_and_zero_errors() {
+    let wipefs_fails = FakeRunner::new(|prog, _| {
+        if prog == "wipefs" {
+            out(1, "", "wipefs failed")
+        } else {
+            out(0, "", "")
+        }
+    });
+    assert!(matches!(
+        crate::backing::create_lvm_volume(&wipefs_fails, "k3s-vg", "pvc-test", 1073741824),
+        Err(BackingError::Command { .. })
+    ));
+
+    let zero_fails = FakeRunner::new(|prog, _| {
+        if prog == "blkdiscard" {
+            out(1, "", "BLKZEROOUT failed")
+        } else {
+            out(0, "", "")
+        }
+    });
+    assert!(matches!(
+        crate::backing::create_lvm_volume(&zero_fails, "k3s-vg", "pvc-test", 1073741824),
+        Err(BackingError::Command { .. })
+    ));
 }

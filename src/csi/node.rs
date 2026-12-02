@@ -165,6 +165,8 @@ use crate::agent::nodes::NodeMap;
 use crate::agent::run::{Agent, AgentError, Outcome, has_entry, uid_of};
 use crate::agent::status::usable;
 use crate::crd::{NodeKind, ReplicatedVolume};
+use crate::drbd::adm::Drbd;
+use crate::drbd::status::Role;
 use crate::exec::command_line;
 use crate::membership::{Join, Leave, MembershipError, join_as_client, leave_as_client};
 use crate::model::valid_volume_name;
@@ -242,6 +244,7 @@ pub fn mount_status(error: MountError) -> Status {
         MountError::Open { .. }
         | MountError::AmbiguousSignature { .. }
         | MountError::NotABlockDevice { .. }
+        | MountError::TimedOut { .. }
         | MountError::Io { .. } => Status::unavailable(text),
         MountError::WrongFilesystem { .. }
         | MountError::Busy { .. }
@@ -780,7 +783,7 @@ impl NodeService {
     /// Takes the cross-process volume file lock, re-checks the device
     /// signature under that lock, and runs `mkfs.ext4` only when the device is
     /// still empty.
-    async fn format_under_flock(&self, volume: &str, device: &Path) -> Result<(), Status> {
+    async fn format_under_flock(&self, volume: &str, device: &Path, size_bytes: u64) -> Result<(), Status> {
         enum FormatLockError {
             Reconcile(ReconcileError),
             ForeignFs(String),
@@ -807,7 +810,7 @@ impl NodeService {
                     allow_regular_files,
                 };
                 match mount.signature(&target) {
-                    Ok(Signature::Empty) => mount.mkfs_ext4(&target).map_err(FormatLockError::Mount),
+                    Ok(Signature::Empty) => mount.mkfs_ext4(&target, size_bytes).map_err(FormatLockError::Mount),
                     Ok(Signature::Ext4) => Ok(()),
                     Ok(Signature::Other(fs)) => Err(FormatLockError::ForeignFs(fs)),
                     Err(e) => Err(FormatLockError::Mount(e)),
@@ -867,7 +870,8 @@ impl NodeService {
             Format::MarkThenMount => self.mark_formatted(&object, &volume).await?,
             Format::FormatThenMark => {
                 self.still_unformatted(&object, &volume).await?;
-                self.format_under_flock(&volume, &device).await?;
+                self.format_under_flock(&volume, &device, object.spec.size_bytes)
+                    .await?;
                 self.mark_formatted(&object, &volume).await?;
             }
         }
@@ -885,7 +889,8 @@ impl NodeService {
     }
 
     /// Takes the resource down and removes the local files of a `Client`
-    /// (module doc, step 3 of the unstage). The guard: no backing file.
+    /// (module doc, step 3 of the unstage). The guard: resource not Primary/open
+    /// and no backing file.
     async fn clean_local(&self, volume: &str) -> Result<(), Status> {
         let name = volume.to_string();
         let volume_group = self.agent.options.volume_group.clone();
@@ -893,10 +898,19 @@ impl NodeService {
             .agent
             .blocking(move |paths, runner| {
                 let vg_guard = volume_group.clone();
-                let guard = || match local(paths, &name, vg_guard.as_deref()) {
-                    Ok(state) if state.image => Err("a backing file exists on this node".to_string()),
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(format!("cannot inspect the backing file: {e}")),
+                let guard = || {
+                    match (Drbd::new(runner)).status(&name) {
+                        Ok(Some(status)) if status.role == Role::Primary || status.devices.iter().any(|d| d.open) => {
+                            return Err("the resource is in use (Primary or open)".to_string());
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(format!("cannot read drbd status: {e}")),
+                    }
+                    match local(paths, runner, &name, vg_guard.as_deref()) {
+                        Ok(state) if state.image => Err("a backing file exists on this node".to_string()),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(format!("cannot inspect the backing file: {e}")),
+                    }
                 };
                 Reconciler {
                     paths,

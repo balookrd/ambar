@@ -10,7 +10,7 @@ const THREE_UPTODATE: &str = include_str!("../../../stand/spike/samples/three-up
 #[test]
 fn commands_are_built_as_recorded_on_the_stand() {
     let runner = FakeRunner::new(|_, _| out(0, "", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     drbd.create_md("spike", 7, 1 << 30).unwrap();
     drbd.up("spike").unwrap();
     drbd.adjust("spike").unwrap();
@@ -23,7 +23,7 @@ fn commands_are_built_as_recorded_on_the_stand() {
             "drbdadm up spike",
             "drbdadm adjust spike",
             "drbdadm new-current-uuid --clear-bitmap spike/0",
-            "drbdadm down spike",
+            "drbdsetup down spike",
         ]
     );
 }
@@ -31,7 +31,7 @@ fn commands_are_built_as_recorded_on_the_stand() {
 #[test]
 fn a_failing_command_reports_its_code_and_stderr() {
     let runner = FakeRunner::new(|_, _| out(10, "", "No valid meta data found\n"));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(
         drbd.up("spike"),
         Err(DrbdError::Command {
@@ -45,14 +45,14 @@ fn a_failing_command_reports_its_code_and_stderr() {
 #[test]
 fn adjust_hands_back_the_output_instead_of_judging_the_code() {
     let runner = FakeRunner::new(|_, _| out(1, "", "whatever"));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.adjust("spike").unwrap().code, 1);
 }
 
 #[test]
 fn status_finds_the_resource_by_name() {
     let runner = FakeRunner::new(|_, _| out(0, THREE_UPTODATE, ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.status("spike").unwrap().map(|s| s.node_id), Some(0));
     assert_eq!(drbd.status("other").unwrap(), None);
     assert_eq!(
@@ -64,7 +64,7 @@ fn status_finds_the_resource_by_name() {
 #[test]
 fn all_statuses_queries_all_resources() {
     let runner = FakeRunner::new(|_, _| out(0, THREE_UPTODATE, ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     let all = drbd.all_statuses().unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].name, "spike");
@@ -75,14 +75,14 @@ fn all_statuses_queries_all_resources() {
 fn status_without_configured_resources_is_none() {
     // Recorded on the stand: an empty JSON array and a blank line.
     let runner = FakeRunner::new(|_, _| out(0, "[\n]\n\n", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.status("spike").unwrap(), None);
 }
 
 #[test]
 fn status_rejects_output_that_is_not_json() {
     let runner = FakeRunner::new(|_, _| out(0, "# No currently configured DRBD found.\n", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     let err = drbd.status("spike").unwrap_err();
     assert!(
         matches!(&err, DrbdError::Status(text) if text.contains("unexpected output")),
@@ -93,14 +93,14 @@ fn status_rejects_output_that_is_not_json() {
 #[test]
 fn status_fails_when_drbdsetup_fails() {
     let runner = FakeRunner::new(|_, _| out(20, "", "modprobe: FATAL: Module drbd not found\n"));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert!(matches!(drbd.status("spike"), Err(DrbdError::Command { code: 20, .. })));
 }
 
 #[test]
 fn status_trusts_the_exit_code_before_stdout() {
     let runner = FakeRunner::new(|_, _| out(1, "[\n]\n", "boom\n"));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(
         drbd.status("spike"),
         Err(DrbdError::Command {
@@ -114,7 +114,7 @@ fn status_trusts_the_exit_code_before_stdout() {
 #[test]
 fn status_reports_malformed_json_after_a_successful_exit() {
     let runner = FakeRunner::new(|_, _| out(0, "[ {\"name\": ", ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert!(matches!(drbd.status("spike"), Err(DrbdError::Status(_))));
 }
 
@@ -123,11 +123,11 @@ fn status_missing_resource_with_exit_code_10_is_none() {
     // Recorded on the stand (P3): `drbdsetup status <vol> --json` for a missing
     // resource exits with code 10, `[\n]\n\n` on stdout, and `<vol>: No such resource` on stderr.
     let runner = FakeRunner::new(|_, _| out(10, "[\n]\n\n", "spike: No such resource\n"));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.status("spike").unwrap(), None);
 
     let other_err = FakeRunner::new(|_, _| out(10, "", "No valid meta data found\n"));
-    let drbd_err = Drbd { runner: &other_err };
+    let drbd_err = Drbd::new(&other_err);
     assert!(matches!(
         drbd_err.status("spike"),
         Err(DrbdError::Command { code: 10, .. })
@@ -160,7 +160,7 @@ const P10_UNCLEAN_STDERR: &str = "Found meta data is \"unclean\", please apply-a
 #[test]
 fn a_dump_md_that_succeeds_with_the_just_created_state_is_fresh() {
     let runner = FakeRunner::new(|_, _| out(0, P10_1_JUST_CREATED, ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.metadata("p10"), Ok(Metadata::Fresh));
     assert_eq!(runner.calls(), ["drbdadm dump-md p10"]);
 }
@@ -168,14 +168,14 @@ fn a_dump_md_that_succeeds_with_the_just_created_state_is_fresh() {
 #[test]
 fn a_dump_md_that_succeeds_with_a_used_state_is_used() {
     let runner = FakeRunner::new(|_, _| out(0, P10_5_FILESYSTEM_AND_FILE, ""));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.metadata("p10"), Ok(Metadata::Used));
 }
 
 #[test]
 fn metadata_is_absent_on_the_code_and_message_recorded_for_an_empty_file() {
     let runner = FakeRunner::new(|_, _| out(255, "", P7_NO_METADATA_STDERR));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.metadata("p7"), Ok(Metadata::Absent));
 }
 
@@ -184,7 +184,7 @@ fn the_marker_alone_is_not_enough_when_the_command_succeeded() {
     // Exit code 0 with the P7 message on stderr and no dump on stdout: not
     // "absent", and an unreadable dump is never "fresh".
     let runner = FakeRunner::new(|_, _| out(0, "", P7_NO_METADATA_STDERR));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.metadata("p7"), Ok(Metadata::Used));
 }
 
@@ -192,7 +192,7 @@ fn the_marker_alone_is_not_enough_when_the_command_succeeded() {
 fn a_dump_md_that_succeeds_without_a_readable_dump_is_used() {
     for stdout in ["", "\n", "garbage\n", "# DRBD meta data dump\n"] {
         let runner = FakeRunner::new(move |_, _| out(0, stdout, ""));
-        let drbd = Drbd { runner: &runner };
+        let drbd = Drbd::new(&runner);
         assert_eq!(drbd.metadata("p7"), Ok(Metadata::Used), "{stdout:?}");
     }
 }
@@ -209,7 +209,7 @@ fn any_other_failure_of_dump_md_is_a_failed_check() {
         (-1, ""),
     ] {
         let runner = FakeRunner::new(move |_, _| out(code, "", stderr));
-        let drbd = Drbd { runner: &runner };
+        let drbd = Drbd::new(&runner);
         let err = drbd.metadata("p7").unwrap_err();
         assert!(
             matches!(&err, DrbdError::MetadataCheck { volume, detail }
@@ -224,7 +224,7 @@ fn unclean_metadata_is_used() {
     // P10 (2)-(6): `dump-md` after `up` and `down`; the activity log was not
     // applied, so the metadata was attached at least once.
     let runner = FakeRunner::new(|_, _| out(255, "", P10_UNCLEAN_STDERR));
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     assert_eq!(drbd.metadata("p10"), Ok(Metadata::Used));
     assert_eq!(runner.calls(), ["drbdadm dump-md p10"]);
 }
@@ -235,7 +235,7 @@ fn the_unclean_marker_wins_over_the_no_metadata_marker() {
     let reversed = format!("{P10_UNCLEAN_STDERR}{P7_NO_METADATA_STDERR}");
     for (name, stderr) in [("no-metadata first", both), ("unclean first", reversed)] {
         let runner = FakeRunner::new(move |_, _| out(255, "", &stderr));
-        let drbd = Drbd { runner: &runner };
+        let drbd = Drbd::new(&runner);
         assert_eq!(drbd.metadata("p10"), Ok(Metadata::Used), "{name}");
     }
 }
@@ -245,10 +245,10 @@ fn stderr_markers_are_not_consulted_after_a_successful_exit() {
     for stderr in [P10_UNCLEAN_STDERR, P7_NO_METADATA_STDERR] {
         // A just-created dump stays Fresh whatever stderr says ...
         let runner = FakeRunner::new(move |_, _| out(0, P10_1_JUST_CREATED, stderr));
-        assert_eq!(Drbd { runner: &runner }.metadata("p10"), Ok(Metadata::Fresh));
+        assert_eq!(Drbd::new(&runner).metadata("p10"), Ok(Metadata::Fresh));
         // ... and an unreadable one is Used, never Absent.
         let runner = FakeRunner::new(move |_, _| out(0, "", stderr));
-        assert_eq!(Drbd { runner: &runner }.metadata("p10"), Ok(Metadata::Used));
+        assert_eq!(Drbd::new(&runner).metadata("p10"), Ok(Metadata::Used));
     }
 }
 
@@ -260,7 +260,7 @@ fn a_dump_md_that_cannot_start_is_a_failed_check() {
             Err(std::io::Error::other("no such program"))
         }
     }
-    let drbd = Drbd { runner: &Broken };
+    let drbd = Drbd::new(&Broken);
     assert!(matches!(drbd.metadata("p7"), Err(DrbdError::Spawn { .. })));
 }
 
@@ -300,7 +300,7 @@ fn create_md_runs_with_a_limit_that_grows_with_the_volume() {
     let runner = LimitRecorder {
         calls: Mutex::new(Vec::new()),
     };
-    let drbd = Drbd { runner: &runner };
+    let drbd = Drbd::new(&runner);
     drbd.create_md("spike", 7, 1 << 40).unwrap();
     drbd.up("spike").unwrap();
     assert_eq!(
@@ -323,7 +323,7 @@ fn a_timeout_and_a_failed_start_both_read_as_a_command_that_did_not_complete() {
             Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "killed after 120s"))
         }
     }
-    let err = Drbd { runner: &TimesOut }.up("spike").unwrap_err();
+    let err = Drbd::new(&TimesOut).up("spike").unwrap_err();
     assert_eq!(
         err.to_string(),
         "`drbdadm up spike` did not run to completion: killed after 120s"
@@ -606,4 +606,37 @@ fn comments_and_the_random_device_uuid_do_not_matter() {
         .replace("device-uuid 0x9A9C813A219E8F2D;", "device-uuid 0x1111111111111111;");
     assert_ne!(changed, P10_1_JUST_CREATED);
     assert_eq!(classify_dump(&changed), Metadata::Fresh);
+}
+
+#[test]
+fn with_config_passes_dash_c_to_drbdadm_and_uses_drbdsetup_for_down() {
+    let runner = FakeRunner::new(|_, _| out(0, "", ""));
+    let cfg = Path::new("/etc/drbd.d/spike.res.conf");
+    let drbd = Drbd::with_config(&runner, cfg);
+    drbd.create_md("spike", 7, 1 << 30).unwrap();
+    drbd.up("spike").unwrap();
+    drbd.adjust("spike").unwrap();
+    drbd.skip_initial_sync("spike").unwrap();
+    drbd.down("spike").unwrap();
+    assert_eq!(
+        runner.calls(),
+        [
+            "drbdadm -c /etc/drbd.d/spike.res.conf create-md --force --max-peers=7 spike",
+            "drbdadm -c /etc/drbd.d/spike.res.conf up spike",
+            "drbdadm -c /etc/drbd.d/spike.res.conf adjust spike",
+            "drbdadm -c /etc/drbd.d/spike.res.conf new-current-uuid --clear-bitmap spike/0",
+            "drbdsetup down spike",
+        ]
+    );
+}
+
+#[test]
+fn metadata_on_device_invokes_drbdmeta_directly() {
+    let runner = FakeRunner::new(|_, _| out(0, P10_1_JUST_CREATED, ""));
+    let drbd = Drbd::new(&runner);
+    assert_eq!(
+        drbd.metadata_on_device("spike", 1007, Path::new("/dev/loop3")),
+        Ok(Metadata::Fresh)
+    );
+    assert_eq!(runner.calls(), ["drbdmeta 1007 v09 /dev/loop3 internal dump-md"]);
 }

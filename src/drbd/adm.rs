@@ -5,6 +5,7 @@
 //! after a state-changing command instead of trusting the code. These
 //! wrappers therefore fail only when a command clearly did not run.
 
+use std::path::Path;
 use std::time::Duration;
 
 use crate::exec::{DEFAULT_COMMAND_TIMEOUT, Output, Runner, command_line};
@@ -304,24 +305,31 @@ pub fn create_md_timeout(size_bytes: u64) -> Duration {
 
 pub struct Drbd<'a> {
     pub runner: &'a dyn Runner,
+    /// Optional per-volume config file passed to `drbdadm -c <config>` so one
+    /// broken or conflicting `.res` file in `/etc/drbd.d` cannot block other
+    /// volumes on the node.
+    pub config: Option<&'a Path>,
 }
 
-impl Drbd<'_> {
+impl<'a> Drbd<'a> {
+    pub fn new(runner: &'a dyn Runner) -> Self {
+        Self { runner, config: None }
+    }
+
+    pub fn with_config(runner: &'a dyn Runner, config: &'a Path) -> Self {
+        Self {
+            runner,
+            config: Some(config),
+        }
+    }
+
     /// Writes fresh metadata onto the backing device of `volume`, a volume
     /// of `size_bytes`; the size only sets the time limit (`create_md_timeout`).
     /// Destroys existing metadata: call only for a backing file without the
     /// readiness marker `<volume>.img.ready`; the reconcile logic enforces it.
     pub fn create_md(&self, volume: &str, max_peers: u32, size_bytes: u64) -> Result<(), DrbdError> {
         let peers = format!("--max-peers={max_peers}");
-        let args = ["create-md", "--force", &peers, volume];
-        let out = self
-            .runner
-            .run_with_timeout("drbdadm", &args, create_md_timeout(size_bytes))
-            .map_err(|e| DrbdError::Spawn {
-                command: command_line("drbdadm", &args),
-                message: e.to_string(),
-            })?;
-        Self::judge("drbdadm", &args, out)
+        self.checked_adm_with_timeout(&["create-md", "--force", &peers, volume], create_md_timeout(size_bytes))
     }
 
     /// Reads the metadata of the resource that is not configured in the
@@ -335,7 +343,20 @@ impl Drbd<'_> {
     /// file. That includes a busy device with the resource up (P7 (3), code
     /// 20).
     pub fn metadata(&self, volume: &str) -> Result<Metadata, DrbdError> {
-        let out = self.run("drbdadm", &["dump-md", volume])?;
+        let out = self.run_adm(&["dump-md", volume])?;
+        Self::parse_metadata_output(volume, "drbdadm dump-md", out)
+    }
+
+    /// Reads internal DRBD v09 metadata directly from `device` via `drbdmeta`
+    /// without touching `/etc/drbd.d` or requiring a resource file.
+    pub fn metadata_on_device(&self, volume: &str, minor: u32, device: &Path) -> Result<Metadata, DrbdError> {
+        let minor_arg = minor.to_string();
+        let dev_arg = device.to_string_lossy();
+        let out = self.run("drbdmeta", &[&minor_arg, "v09", &dev_arg, "internal", "dump-md"])?;
+        Self::parse_metadata_output(volume, "drbdmeta dump-md", out)
+    }
+
+    fn parse_metadata_output(volume: &str, label: &str, out: Output) -> Result<Metadata, DrbdError> {
         if out.success() {
             return Ok(classify_dump(&out.stdout));
         }
@@ -347,13 +368,13 @@ impl Drbd<'_> {
         }
         Err(DrbdError::MetadataCheck {
             volume: volume.to_string(),
-            detail: format!("drbdadm dump-md failed with code {}: {}", out.code, out.stderr.trim()),
+            detail: format!("{label} failed with code {}: {}", out.code, out.stderr.trim()),
         })
     }
 
     /// Configures a resource that is not configured in the kernel yet.
     pub fn up(&self, volume: &str) -> Result<(), DrbdError> {
-        self.checked("drbdadm", &["up", volume])
+        self.checked_adm(&["up", volume])
     }
 
     /// Brings an already configured resource in line with its resource file.
@@ -361,11 +382,14 @@ impl Drbd<'_> {
     /// kernel rejected the change, zero is not proof, so re-read the status
     /// as well.
     pub fn adjust(&self, volume: &str) -> Result<Output, DrbdError> {
-        self.run("drbdadm", &["adjust", volume])
+        self.run_adm(&["adjust", volume])
     }
 
+    /// Takes a resource down directly in the kernel via `drbdsetup down` so it
+    /// works even when `/etc/drbd.d` contains a broken or conflicting `.res`
+    /// file or when this volume's `.res` file is already gone.
     pub fn down(&self, volume: &str) -> Result<(), DrbdError> {
-        self.checked("drbdadm", &["down", volume])
+        self.checked("drbdsetup", &["down", volume])
     }
 
     /// Declares all copies of a brand-new volume identical, so DRBD does not
@@ -375,7 +399,7 @@ impl Drbd<'_> {
     /// synced marker is absent; the reconcile logic enforces all three.
     pub fn skip_initial_sync(&self, volume: &str) -> Result<(), DrbdError> {
         let target = format!("{volume}/0");
-        self.checked("drbdadm", &["new-current-uuid", "--clear-bitmap", &target])
+        self.checked_adm(&["new-current-uuid", "--clear-bitmap", &target])
     }
 
     fn parse_status_output(args: &[&str], out: Output) -> Result<Vec<ResourceStatus>, DrbdError> {
@@ -415,6 +439,50 @@ impl Drbd<'_> {
         }
         let all = Self::parse_status_output(&args, out)?;
         Ok(all.into_iter().find(|r| r.name == volume))
+    }
+
+    fn run_adm(&self, sub_args: &[&str]) -> Result<Output, DrbdError> {
+        if let Some(cfg) = self.config {
+            let cfg_str = cfg.to_string_lossy();
+            let mut args = Vec::with_capacity(sub_args.len() + 2);
+            args.push("-c");
+            args.push(&cfg_str);
+            args.extend_from_slice(sub_args);
+            self.run("drbdadm", &args)
+        } else {
+            self.run("drbdadm", sub_args)
+        }
+    }
+
+    fn checked_adm(&self, sub_args: &[&str]) -> Result<(), DrbdError> {
+        if let Some(cfg) = self.config {
+            let cfg_str = cfg.to_string_lossy();
+            let mut args = Vec::with_capacity(sub_args.len() + 2);
+            args.push("-c");
+            args.push(&cfg_str);
+            args.extend_from_slice(sub_args);
+            self.checked("drbdadm", &args)
+        } else {
+            self.checked("drbdadm", sub_args)
+        }
+    }
+
+    fn checked_adm_with_timeout(&self, sub_args: &[&str], timeout: Duration) -> Result<(), DrbdError> {
+        let cfg_owned = self.config.map(|c| c.to_string_lossy().into_owned());
+        let mut args = Vec::with_capacity(sub_args.len() + 2);
+        if let Some(cfg_str) = cfg_owned.as_deref() {
+            args.push("-c");
+            args.push(cfg_str);
+        }
+        args.extend_from_slice(sub_args);
+        let out = self
+            .runner
+            .run_with_timeout("drbdadm", &args, timeout)
+            .map_err(|e| DrbdError::Spawn {
+                command: command_line("drbdadm", &args),
+                message: e.to_string(),
+            })?;
+        Self::judge("drbdadm", &args, out)
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<Output, DrbdError> {

@@ -58,6 +58,14 @@ impl Paths {
         self.res_dir.join(format!("{volume}.res"))
     }
 
+    /// Per-volume `drbdadm -c` wrapper config (`global { usage-count no; }` +
+    /// `include "<res_file>"`). Not matched by the `*.res` include of
+    /// `drbd.conf`, so a broken or conflicting `.res` file of another volume
+    /// never blocks `drbdadm` for this volume.
+    pub fn res_conf(&self, volume: &str) -> PathBuf {
+        self.res_dir.join(format!("{volume}.res.conf"))
+    }
+
     /// Copy of the resource file as last applied with a confirmed effect
     /// (`drbdadm up` or `adjust` followed by a matching status). Not matched
     /// by the `*.res` include of `drbd.conf`.
