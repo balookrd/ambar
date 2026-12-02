@@ -113,7 +113,7 @@ Phase 4 and Phase 5 validations were conducted on a live 3-node FriendlyElec Nan
 | Broken connections (split-brain) | N/A | **0** | — | Occurred | 0 | **PASS** |
 
 Summary:
-- **Memory footprint**: Driver pods consume only 39–45 MiB anon memory per node (well below the 64 MiB benchmark target and far superior to Longhorn's 145–348 MiB; the DaemonSet sets a 256 MiB memory limit on `ambar` for `mkfs.ext4`/`drbdmeta` peaks and 64 MiB on sidecars). The k3s server RSS delta is +4.4..+29.1 MiB (vs 180–450 MiB in Longhorn).
+- **Memory footprint**: Driver pods consume only 39–45 MiB anon memory per node (well below the 64 MiB benchmark target and far superior to Longhorn's 145–348 MiB; the DaemonSet sets a 256 MiB memory limit on `ambar` for `mkfs.ext4`/`drbdmeta` peaks, 128 MiB on `csi-provisioner`, and 64 MiB on `node-driver-registrar`). The k3s server RSS delta is +4.4..+29.1 MiB (vs 180–450 MiB in Longhorn).
 - **Replication reliability**: 100% quorum retention and 0 split-brain under continuous 10-minute multi-volume workload.
 - **I/O Latency**: Direct LVM block backend (Phase 5) reduced 4K `fsync` p50 latency to **12.65 ms** on 3 replicas (`ambar-r3`) and **10.03 ms** on 2 replicas + witness (`ambar-r2`), delivering a **2.4x–2.8x speedup** over the Phase 4 loopback baseline (30.28 ms and 27.92 ms) and increasing transaction write IOPS by +127%..+167% (from 32 to 73 IOPS on `ambar-r3`, and from 35 to 93 IOPS on `ambar-r2`). This confirms elimination of the loopback layer and ext4/JBD2 double journaling. Remaining latency is primarily physical flash flush latency of the NVMe SSDs (2.58 ms baseline) replicated synchronously over the network in Protocol C.
 
