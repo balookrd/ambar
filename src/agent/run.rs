@@ -861,13 +861,7 @@ impl Agent {
                 let all: &[(String, u32, u16)] = match peers_snapshot {
                     Some(peers) => peers,
                     None => {
-                        fetched = self
-                            .volumes
-                            .list()
-                            .await?
-                            .into_iter()
-                            .filter_map(|v| Some((v.metadata.name?, v.spec.minor, v.spec.port)))
-                            .collect::<Vec<_>>();
+                        fetched = self.volumes.peers_snapshot().await?;
                         &fetched
                     }
                 };
@@ -1738,56 +1732,23 @@ impl Agent {
             }
         };
 
-        let mounted_by_volume =
-            tokio::task::spawn_blocking(|| mounted_pod_uids_by_volume(Path::new("/var/lib/kubelet/pods")))
-                .await
-                .unwrap_or_default();
-
-        // 1. Taint management (R32)
-        let should_taint = crate::agent::taint::should_taint_node(&statuses);
-        if taint_tracker.needs_reconcile(should_taint, now)
-            && reconcile_node_taint(&*self.volumes, &self.node, should_taint)
-                .await
-                .is_ok()
-        {
-            self.is_tainted.store(should_taint, Ordering::SeqCst);
-            taint_tracker.record_synced(should_taint, now);
-        }
-
-        // 2. Quorum loss tracking and pod eviction (R33)
-        for status in &statuses {
-            let is_mounted = status.role == Role::Primary || status.devices.iter().any(|d| d.open);
-            let has_quorum = status.quorum();
-            let mounted_uids = mounted_by_volume.get(&status.name).map(Vec::as_slice).unwrap_or(&[]);
-            let check = VolumeQuorumCheck {
-                volume: &status.name,
-                is_mounted,
-                has_quorum,
-                node: &self.node,
-                mounted_uids,
-                now,
-            };
-            if let Err(e) = check_volume_quorum(quorum_tracker, &*self.volumes, check).await {
-                eprintln!(
-                    "ambar-agent: warning: volume {:?}: failed to check quorum / evict pods: {e}",
-                    status.name
-                );
-            }
-        }
-
-        // 3. Auto-adjust StandAlone Secondary connections and split-brain tracking (R34, R35)
+        // 1. Local-only actions first so an unreachable API server never stalls
+        // StandAlone auto-adjust or freezes Prometheus DRBD metrics.
         for status in &statuses {
             if !crate::model::valid_volume_name(&status.name) {
                 continue;
             }
+            let name = status.name.clone();
+            // Acquire the non-blocking volume lock BEFORE advancing
+            // StandaloneTracker attempts so a busy CSI/reconcile pass never
+            // burns auto-adjust attempts or falsely flags split-brain.
+            let Some(_lock) = self.locks.try_lock(&name) else {
+                continue;
+            };
             if let crate::agent::standalone::StandaloneAction::RunAdjust { attempt } =
                 standalone_tracker.check(status, now)
             {
-                let name = status.name.clone();
                 let vg = self.options.volume_group.clone();
-                let Some(_lock) = self.locks.try_lock(&name) else {
-                    continue;
-                };
                 let adjusted = self
                     .blocking(move |paths, runner| {
                         let reconciler = Reconciler {
@@ -1834,6 +1795,87 @@ impl Agent {
         quorum_tracker.retain_volumes(&active_volumes);
         standalone_tracker.retain_volumes(&active_volumes);
 
+        // Publish Prometheus metrics immediately from local DRBD status before
+        // any API calls that may time out during network isolation.
+        static DRBD_VERSION: OnceLock<Option<String>> = OnceLock::new();
+        let drbd_ver: Option<&str> = if let Some(cached) = DRBD_VERSION.get() {
+            cached.as_deref()
+        } else {
+            let loaded = tokio::task::spawn_blocking(|| {
+                std::fs::read_to_string(Path::new("/sys/module/drbd/version"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            })
+            .await
+            .ok()
+            .flatten();
+            DRBD_VERSION.get_or_init(|| loaded).as_deref()
+        };
+        let publish_metrics = |tainted: bool| {
+            let mut volume_metrics = Vec::with_capacity(statuses.len());
+            let mut total_allocated: u64 = 0;
+            for status in &statuses {
+                let manual = standalone_tracker.is_manual_check_needed(&status.name);
+                let size = status.device().filter(|d| !d.client).map_or(0, |d| d.size * 1024);
+                total_allocated += size;
+                volume_metrics.push(VolumeMetricData {
+                    name: &status.name,
+                    status: Some(status),
+                    manual_check_needed: manual,
+                });
+            }
+            let metric_data = NodeMetricData {
+                node: &self.node,
+                drbd_version: drbd_ver,
+                is_tainted: tainted,
+                allocated_bytes: total_allocated,
+                volumes: volume_metrics,
+            };
+            self.metrics.update(render_metrics(&metric_data));
+        };
+        let initial_tainted = self.is_tainted.load(Ordering::SeqCst);
+        publish_metrics(initial_tainted);
+
+        let mounted_by_volume =
+            tokio::task::spawn_blocking(|| mounted_pod_uids_by_volume(Path::new("/var/lib/kubelet/pods")))
+                .await
+                .unwrap_or_default();
+
+        // 2. Taint management (R32)
+        let should_taint = crate::agent::taint::should_taint_node(&statuses);
+        if taint_tracker.needs_reconcile(should_taint, now)
+            && reconcile_node_taint(&*self.volumes, &self.node, should_taint)
+                .await
+                .is_ok()
+        {
+            self.is_tainted.store(should_taint, Ordering::SeqCst);
+            taint_tracker.record_synced(should_taint, now);
+            if should_taint != initial_tainted {
+                publish_metrics(should_taint);
+            }
+        }
+
+        // 3. Quorum loss tracking and pod eviction (R33)
+        for status in &statuses {
+            let is_mounted = status.role == Role::Primary || status.devices.iter().any(|d| d.open);
+            let has_quorum = status.quorum();
+            let mounted_uids = mounted_by_volume.get(&status.name).map(Vec::as_slice).unwrap_or(&[]);
+            let check = VolumeQuorumCheck {
+                volume: &status.name,
+                is_mounted,
+                has_quorum,
+                node: &self.node,
+                mounted_uids,
+                now,
+            };
+            if let Err(e) = check_volume_quorum(quorum_tracker, &*self.volumes, check).await {
+                eprintln!(
+                    "ambar-agent: warning: volume {:?}: failed to check quorum / evict pods: {e}",
+                    status.name
+                );
+            }
+        }
+
         // 4. Stale Client cleanup without pods (R36), debounced via CleanupTracker
         if self.ready.load(Ordering::Acquire)
             && cleanup_tracker.should_run(now)
@@ -1850,42 +1892,6 @@ impl Agent {
                 }
             }
         }
-
-        // 5. Prometheus metrics update (R38)
-        static DRBD_VERSION: OnceLock<Option<String>> = OnceLock::new();
-        let drbd_ver: Option<&str> = if let Some(cached) = DRBD_VERSION.get() {
-            cached.as_deref()
-        } else {
-            let loaded = tokio::task::spawn_blocking(|| {
-                std::fs::read_to_string(Path::new("/sys/module/drbd/version"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            })
-            .await
-            .ok()
-            .flatten();
-            DRBD_VERSION.get_or_init(|| loaded).as_deref()
-        };
-        let mut volume_metrics = Vec::new();
-        let mut total_allocated: u64 = 0;
-        for status in &statuses {
-            let manual = standalone_tracker.is_manual_check_needed(&status.name);
-            let size = status.device().filter(|d| !d.client).map_or(0, |d| d.size * 1024);
-            total_allocated += size;
-            volume_metrics.push(VolumeMetricData {
-                name: &status.name,
-                status: Some(status),
-                manual_check_needed: manual,
-            });
-        }
-        let metric_data = NodeMetricData {
-            node: &self.node,
-            drbd_version: drbd_ver,
-            is_tainted: self.is_tainted.load(Ordering::SeqCst),
-            allocated_bytes: total_allocated,
-            volumes: volume_metrics,
-        };
-        self.metrics.update(render_metrics(&metric_data));
 
         Ok(())
     }

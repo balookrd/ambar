@@ -114,6 +114,16 @@ pub trait Volumes: Send + Sync {
         self.get(name).await
     }
     async fn list(&self) -> Result<Vec<ReplicatedVolume>, ApiError>;
+    /// Lightweight `(name, minor, port)` snapshot for collision detection
+    /// without cloning full `ReplicatedVolume` objects from the cache.
+    async fn peers_snapshot(&self) -> Result<Vec<(String, u32, u16)>, ApiError> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter_map(|v| Some((v.metadata.name?, v.spec.minor, v.spec.port)))
+            .collect())
+    }
     /// Every object as the API server holds it now: a live LIST, never the
     /// watch cache. A caller that decides from the list what is free (the
     /// placement of a new volume) needs this one: the cache lags behind a
@@ -652,6 +662,23 @@ impl Volumes for KubeVolumes {
         Ok(list.items)
     }
 
+    async fn peers_snapshot(&self) -> Result<Vec<(String, u32, u16)>, ApiError> {
+        if self.listed.load(Ordering::SeqCst) {
+            return Ok(self
+                .cache
+                .state()
+                .iter()
+                .filter_map(|v| Some((v.metadata.name.clone()?, v.spec.minor, v.spec.port)))
+                .collect());
+        }
+        let list = call(self.api.list(&ListParams::default())).await?;
+        Ok(list
+            .items
+            .into_iter()
+            .filter_map(|v| Some((v.metadata.name?, v.spec.minor, v.spec.port)))
+            .collect())
+    }
+
     async fn list_fresh(&self) -> Result<Vec<ReplicatedVolume>, ApiError> {
         // Default parameters: no `resourceVersion` (a list without it is a consistent read) and no
         // `limit` (the server returns everything in one response). The
@@ -912,7 +939,25 @@ impl Volumes for KubeVolumes {
             return stream::empty().boxed();
         };
         let listed = self.listed.clone();
-        let events = watcher_fn(self.api.clone(), watcher::Config::default()).default_backoff();
+        let events = watcher_fn(self.api.clone(), watcher::Config::default())
+            .default_backoff()
+            .map(|res| {
+                res.map(|ev| match ev {
+                    Event::Apply(mut v) => {
+                        v.metadata.managed_fields = None;
+                        Event::Apply(v)
+                    }
+                    Event::InitApply(mut v) => {
+                        v.metadata.managed_fields = None;
+                        Event::InitApply(v)
+                    }
+                    Event::Delete(mut v) => {
+                        v.metadata.managed_fields = None;
+                        Event::Delete(v)
+                    }
+                    other => other,
+                })
+            });
         reflector::reflector(writer, events)
             .filter_map(move |item| {
                 let listed = listed.clone();

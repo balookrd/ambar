@@ -640,3 +640,40 @@ fn metadata_on_device_invokes_drbdmeta_directly() {
     );
     assert_eq!(runner.calls(), ["drbdmeta 1007 v09 /dev/loop3 internal dump-md"]);
 }
+
+#[test]
+fn read_only_queries_use_short_read_timeout() {
+    struct RecordingTimeoutRunner {
+        seen: Mutex<Vec<(String, Duration)>>,
+    }
+
+    impl crate::exec::Runner for RecordingTimeoutRunner {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
+            panic!("read-only query must use run_with_timeout: {program} {args:?}");
+        }
+
+        fn run_with_timeout(&self, program: &str, args: &[&str], timeout: Duration) -> std::io::Result<Output> {
+            self.seen.lock().unwrap().push((command_line(program, args), timeout));
+            if program == "drbdsetup" {
+                Ok(out(0, "[]\n", ""))
+            } else {
+                Ok(out(0, P10_1_JUST_CREATED, ""))
+            }
+        }
+    }
+
+    let runner = RecordingTimeoutRunner {
+        seen: Mutex::new(Vec::new()),
+    };
+    let drbd = Drbd::new(&runner);
+    drbd.all_statuses().unwrap();
+    drbd.status("spike").unwrap();
+    drbd.metadata("spike").unwrap();
+    drbd.metadata_on_device("spike", 1007, Path::new("/dev/loop3")).unwrap();
+
+    let seen = runner.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for (cmd, timeout) in seen.iter() {
+        assert_eq!(*timeout, READ_COMMAND_TIMEOUT, "wrong timeout for {cmd}");
+    }
+}

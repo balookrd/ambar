@@ -303,6 +303,10 @@ pub fn create_md_timeout(size_bytes: u64) -> Duration {
     DEFAULT_COMMAND_TIMEOUT.max(Duration::from_secs(seconds))
 }
 
+/// Time limit for read-only DRBD queries (`drbdsetup status`, `dump-md`) so a
+/// stalled netlink call cannot blind the 2 s failure loop for 120 s.
+pub const READ_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Drbd<'a> {
     pub runner: &'a dyn Runner,
     /// Optional per-volume config file passed to `drbdadm -c <config>` so one
@@ -343,7 +347,7 @@ impl<'a> Drbd<'a> {
     /// file. That includes a busy device with the resource up (P7 (3), code
     /// 20).
     pub fn metadata(&self, volume: &str) -> Result<Metadata, DrbdError> {
-        let out = self.run_adm(&["dump-md", volume])?;
+        let out = self.run_adm_with_timeout(&["dump-md", volume], READ_COMMAND_TIMEOUT)?;
         Self::parse_metadata_output(volume, "drbdadm dump-md", out)
     }
 
@@ -352,7 +356,11 @@ impl<'a> Drbd<'a> {
     pub fn metadata_on_device(&self, volume: &str, minor: u32, device: &Path) -> Result<Metadata, DrbdError> {
         let minor_arg = minor.to_string();
         let dev_arg = device.to_string_lossy();
-        let out = self.run("drbdmeta", &[&minor_arg, "v09", &dev_arg, "internal", "dump-md"])?;
+        let out = self.run_with_timeout(
+            "drbdmeta",
+            &[&minor_arg, "v09", &dev_arg, "internal", "dump-md"],
+            READ_COMMAND_TIMEOUT,
+        )?;
         Self::parse_metadata_output(volume, "drbdmeta dump-md", out)
     }
 
@@ -402,7 +410,7 @@ impl<'a> Drbd<'a> {
         self.checked_adm(&["new-current-uuid", "--clear-bitmap", &target])
     }
 
-    fn parse_status_output(args: &[&str], out: Output) -> Result<Vec<ResourceStatus>, DrbdError> {
+    fn parse_status_output(args: &[&str], out: Output, lenient: bool) -> Result<Vec<ResourceStatus>, DrbdError> {
         if !out.success() {
             return Err(DrbdError::Command {
                 command: command_line("drbdsetup", args),
@@ -418,27 +426,54 @@ impl<'a> Drbd<'a> {
             let first_line = text.lines().next().unwrap_or("");
             return Err(DrbdError::Status(format!("unexpected output: {first_line}")));
         }
-        status::parse(text).map_err(|e| DrbdError::Status(e.to_string()))
+        let res = if lenient {
+            status::parse_lenient(text)
+        } else {
+            status::parse(text)
+        };
+        res.map_err(|e| DrbdError::Status(e.to_string()))
     }
 
     /// Status of all resources currently configured in the kernel.
     pub fn all_statuses(&self) -> Result<Vec<ResourceStatus>, DrbdError> {
         let args = ["status", "--json"];
-        let out = self.run("drbdsetup", &args)?;
-        Self::parse_status_output(&args, out)
+        let out = self.run_with_timeout("drbdsetup", &args, READ_COMMAND_TIMEOUT)?;
+        Self::parse_status_output(&args, out, true)
     }
 
     /// Status of one resource; `None` when it is not configured in the kernel.
     pub fn status(&self, volume: &str) -> Result<Option<ResourceStatus>, DrbdError> {
         let args = ["status", volume, "--json"];
-        let out = self.run("drbdsetup", &args)?;
+        let out = self.run_with_timeout("drbdsetup", &args, READ_COMMAND_TIMEOUT)?;
         if out.code == 10 && out.stderr.contains("No such resource") {
             // Observed on the stand (P3): querying an absent resource exits
             // with code 10, `[\n]\n\n` on stdout, and `<vol>: No such resource`.
             return Ok(None);
         }
-        let all = Self::parse_status_output(&args, out)?;
+        let all = Self::parse_status_output(&args, out, false)?;
         Ok(all.into_iter().find(|r| r.name == volume))
+    }
+
+    fn run_adm_with_timeout(&self, sub_args: &[&str], timeout: Duration) -> Result<Output, DrbdError> {
+        if let Some(cfg) = self.config {
+            let cfg_str = cfg.to_string_lossy();
+            let mut args = Vec::with_capacity(sub_args.len() + 2);
+            args.push("-c");
+            args.push(&cfg_str);
+            args.extend_from_slice(sub_args);
+            self.run_with_timeout("drbdadm", &args, timeout)
+        } else {
+            self.run_with_timeout("drbdadm", sub_args, timeout)
+        }
+    }
+
+    fn run_with_timeout(&self, program: &str, args: &[&str], timeout: Duration) -> Result<Output, DrbdError> {
+        self.runner
+            .run_with_timeout(program, args, timeout)
+            .map_err(|e| DrbdError::Spawn {
+                command: command_line(program, args),
+                message: e.to_string(),
+            })
     }
 
     fn run_adm(&self, sub_args: &[&str]) -> Result<Output, DrbdError> {

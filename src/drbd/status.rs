@@ -175,6 +175,21 @@ pub fn parse(json: &str) -> Result<Vec<ResourceStatus>, serde_json::Error> {
     serde_json::from_str(json)
 }
 
+/// Parses the JSON array printed by `drbdsetup status --json` per element so a
+/// single malformed or foreign resource cannot blind the failure loop for all
+/// other volumes on the node.
+pub fn parse_lenient(json: &str) -> Result<Vec<ResourceStatus>, serde_json::Error> {
+    let raw: Vec<serde_json::Value> = serde_json::from_str(json)?;
+    let mut parsed = Vec::with_capacity(raw.len());
+    for entry in raw {
+        match serde_json::from_value::<ResourceStatus>(entry) {
+            Ok(status) => parsed.push(status),
+            Err(e) => eprintln!("ambar: warning: skipping unparseable DRBD resource status entry: {e}"),
+        }
+    }
+    Ok(parsed)
+}
+
 impl ResourceStatus {
     /// Volume 0: every ambar resource has exactly one volume.
     pub fn device(&self) -> Option<&Device> {

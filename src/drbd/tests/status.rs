@@ -289,3 +289,17 @@ fn state_names_print_as_drbd_spells_them_and_parse_back() {
     assert_eq!(ConnectionState::StandAlone.to_string(), "StandAlone");
     assert_eq!(Role::Secondary.to_string(), "Secondary");
 }
+
+#[test]
+fn parse_lenient_skips_malformed_entry_and_keeps_valid_ones() {
+    let valid: serde_json::Value =
+        serde_json::from_str(include_str!("../../../stand/spike/samples/three-uptodate.json")).unwrap();
+    let combined = serde_json::json!([
+        { "name": "broken-foreign-resource" },
+        valid[0].clone(),
+    ])
+    .to_string();
+    let parsed = parse_lenient(&combined).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "spike");
+}

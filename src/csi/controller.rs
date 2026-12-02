@@ -329,6 +329,8 @@ impl ControllerService {
     /// `UpToDate`; returns the object as last read.
     async fn wait_until_ready(&self, name: &str) -> Result<ReplicatedVolume, Status> {
         let deadline = Instant::now() + self.create_wait;
+        let max_poll = Duration::from_secs(2).max(self.poll);
+        let mut delay = self.poll;
         loop {
             let object = self
                 .volumes
@@ -351,7 +353,8 @@ impl ControllerService {
                     &status,
                 )));
             }
-            sleep(self.poll.min(deadline - now)).await;
+            sleep(delay.min(deadline - now)).await;
+            delay = delay.saturating_mul(2).min(max_poll);
         }
     }
 }
@@ -510,6 +513,8 @@ impl Controller for ControllerService {
                 .map_err(|e| api_status("cannot delete the volume", e))?;
         }
         let deadline = Instant::now() + self.delete_wait;
+        let max_poll = Duration::from_secs(2).max(self.poll);
+        let mut delay = self.poll;
         loop {
             if read("cannot read the volume").await?.is_none() {
                 return Ok(Response::new(DeleteVolumeResponse {}));
@@ -520,7 +525,8 @@ impl Controller for ControllerService {
                     "volume {id:?} is deleted but the node agents have not released it yet (a copy may still be in use)"
                 )));
             }
-            sleep(self.poll.min(deadline - now)).await;
+            sleep(delay.min(deadline - now)).await;
+            delay = delay.saturating_mul(2).min(max_poll);
         }
     }
 

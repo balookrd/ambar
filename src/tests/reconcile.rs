@@ -2448,3 +2448,20 @@ fn reconciler_writes_uses_and_removes_per_volume_drbd_conf() {
     reconciler.remove("spike").unwrap();
     assert!(!conf_path.exists(), "per-volume .res.conf must be removed");
 }
+
+#[test]
+fn lvm_observe_skips_lvs_for_diskless_member() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_paths(&tmp);
+    let runner = FakeRunner::new(|program, _| match program {
+        "drbdsetup" => out(0, "[]\n", ""),
+        "lvs" => panic!("lvs must not be called for a diskless Client/Witness member"),
+        other => panic!("unexpected command: {other}"),
+    });
+    let mut s = spec();
+    // Make lima-dv-3 diskless (Client/Witness).
+    s.nodes.iter_mut().find(|n| n.name == "lima-dv-3").unwrap().diskful = false;
+    let reconciler = Reconciler::with_volume_group(&paths, &runner, Some("k3s-vg".to_string()));
+    let obs = reconciler.observe(&s, "lima-dv-3").unwrap();
+    assert_eq!(obs.file, FileState::Absent);
+}

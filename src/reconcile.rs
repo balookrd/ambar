@@ -401,8 +401,9 @@ impl<'a> Reconciler<'a> {
         let mut done = Vec::new();
         let mut last_status = None;
         let mut status_dirty = true;
+        let rendered = self.rendered(spec);
         for _ in 0..MAX_ROUNDS {
-            let obs = self.observe(spec, node_name)?;
+            let obs = self.observe_with_rendered(spec, node_name, &rendered)?;
             last_status = obs.status.clone();
             status_dirty = false;
             let actions = plan(spec, node_name, &obs)?;
@@ -411,7 +412,7 @@ impl<'a> Reconciler<'a> {
             }
             let mut loop_device = obs.loop_device.clone();
             for action in &actions {
-                self.execute(spec, node_name, action, &mut loop_device)?;
+                self.execute_with_rendered(spec, node_name, action, &mut loop_device, &rendered)?;
             }
             status_dirty = true;
             let skipped = actions.contains(&Action::SkipInitialSync);
@@ -435,10 +436,23 @@ impl<'a> Reconciler<'a> {
     }
 
     pub fn observe(&self, spec: &VolumeSpec, node_name: &str) -> Result<Observed, ReconcileError> {
+        let rendered = self.rendered(spec);
+        self.observe_with_rendered(spec, node_name, &rendered)
+    }
+
+    fn observe_with_rendered(
+        &self,
+        spec: &VolumeSpec,
+        node_name: &str,
+        rendered: &str,
+    ) -> Result<Observed, ReconcileError> {
         let volume = spec.name.as_str();
         let diskful = spec.node(node_name).is_some_and(|n| n.diskful);
         let image = self.paths.image(volume);
         let backing_exists = match &self.volume_group {
+            // Diskless members (Client / Witness) never own a local LV, so skip
+            // the expensive `lvs` fork/exec on every pass.
+            Some(_) if !diskful => false,
             Some(vg) => {
                 let dev_path = backing::lvm_device_path(vg, volume);
                 self.lvm_backing_exists(vg, volume, Path::new(&dev_path))?
@@ -471,7 +485,6 @@ impl<'a> Reconciler<'a> {
         } else {
             backing::link_target(&self.paths.device_link(volume))
         };
-        let rendered = self.rendered(spec);
         let same_text = |path: PathBuf| fs::read_to_string(path).is_ok_and(|on_disk| on_disk == rendered);
         let status = Drbd::new(self.runner).status(volume)?;
 
@@ -487,12 +500,25 @@ impl<'a> Reconciler<'a> {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn execute(
         &self,
         spec: &VolumeSpec,
         node_name: &str,
         action: &Action,
         loop_device: &mut Option<String>,
+    ) -> Result<(), ReconcileError> {
+        let rendered = self.rendered(spec);
+        self.execute_with_rendered(spec, node_name, action, loop_device, &rendered)
+    }
+
+    fn execute_with_rendered(
+        &self,
+        spec: &VolumeSpec,
+        node_name: &str,
+        action: &Action,
+        loop_device: &mut Option<String>,
+        rendered: &str,
     ) -> Result<(), ReconcileError> {
         let volume = spec.name.as_str();
         let drbd = Drbd::new(self.runner);
@@ -551,7 +577,7 @@ impl<'a> Reconciler<'a> {
                     path: self.paths.res_dir.display().to_string(),
                     source,
                 })?;
-                write_atomically(&self.paths.res_file(volume), &self.rendered(spec))?;
+                write_atomically(&self.paths.res_file(volume), rendered)?;
                 ensure_res_conf(self.paths, volume)?;
             }
             Action::CreateMd => {
@@ -602,7 +628,7 @@ impl<'a> Reconciler<'a> {
                     return Err(not_applied("adjust"));
                 }
             }
-            Action::MarkApplied => write_atomically(&self.paths.applied_res(volume), &self.rendered(spec))?,
+            Action::MarkApplied => write_atomically(&self.paths.applied_res(volume), rendered)?,
             Action::SkipInitialSync => {
                 let conf = ensure_res_conf(self.paths, volume)?;
                 Drbd::with_config(self.runner, &conf).skip_initial_sync(volume)?;

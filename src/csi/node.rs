@@ -192,8 +192,11 @@ pub struct NodeService {
     pub poll: Duration,
     /// Where one-line diagnostics go (stderr in production).
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
-    /// Bounds concurrent CSI node operations waiting on or holding volume locks/mounts.
+    /// Bounds concurrent CSI stage/publish operations waiting on or holding volume locks/mounts.
     concurrency: Arc<tokio::sync::Semaphore>,
+    /// Separate pool for `NodeUnstageVolume` / `NodeUnpublishVolume` so stalled
+    /// stages can never starve volume release on the node.
+    teardown_concurrency: Arc<tokio::sync::Semaphore>,
 }
 
 impl NodeService {
@@ -213,6 +216,7 @@ impl NodeService {
             poll: Duration::from_millis(500),
             log: Arc::new(|line| eprintln!("{line}")),
             concurrency: Arc::new(tokio::sync::Semaphore::new(limit)),
+            teardown_concurrency: Arc::new(tokio::sync::Semaphore::new(limit)),
         }
     }
 }
@@ -546,6 +550,21 @@ impl NodeService {
         detached(self.log.clone(), permit, rpc, volume, work).await
     }
 
+    async fn run_detached_teardown<T: Send + 'static>(
+        &self,
+        rpc: &'static str,
+        volume: &str,
+        work: impl Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<T, Status> {
+        let permit = self
+            .teardown_concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("shutting down"))?;
+        detached(self.log.clone(), permit, rpc, volume, work).await
+    }
+
     fn device(&self, object: &ReplicatedVolume) -> PathBuf {
         self.dev_dir.join(format!("drbd{}", object.spec.minor))
     }
@@ -692,6 +711,8 @@ impl NodeService {
     /// progress.
     async fn wait_usable(&self, volume: &str) -> Result<(), Status> {
         let deadline = Instant::now() + self.stage_wait;
+        let max_poll = Duration::from_secs(2).max(self.poll);
+        let mut delay = self.poll;
         let mut outcome = self.pass(volume).await?;
         let mut last_pass_err: Option<String> = None;
         loop {
@@ -711,7 +732,8 @@ impl NodeService {
                 }
                 return Err(Status::unavailable(msg));
             }
-            sleep(self.poll.min(deadline - now)).await;
+            sleep(delay.min(deadline - now)).await;
+            delay = delay.saturating_mul(2).min(max_poll);
             if outcome == Outcome::Progress {
                 outcome = match self.pass(volume).await {
                     Ok(outcome) => {
@@ -1190,7 +1212,7 @@ impl Node for NodeService {
         let staging = absolute("staging_target_path", &request.staging_target_path)?;
         let this = self.clone();
         let name = volume.clone();
-        self.run_detached("NodeUnstageVolume", &name, async move {
+        self.run_detached_teardown("NodeUnstageVolume", &name, async move {
             this.unstage_locked(volume, staging).await
         })
         .await?;
@@ -1227,7 +1249,7 @@ impl Node for NodeService {
 
         let this = self.clone();
         let name = volume.clone();
-        self.run_detached("NodeUnpublishVolume", &name, async move {
+        self.run_detached_teardown("NodeUnpublishVolume", &name, async move {
             this.unpublish_locked(volume, target).await
         })
         .await?;
