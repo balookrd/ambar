@@ -32,7 +32,7 @@ jobs:
             echo "invalid CalVer tag '$TAG', expected vYY.M.PATCH without leading zero in month (e.g. v26.11.0)" >&2
             exit 1
           fi
-          git fetch origin main --depth=0
+          git fetch origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
             || { echo "tagged commit $GITHUB_SHA is not reachable from origin/main" >&2; exit 1; }
           python3 .github/scripts/version.py check "${TAG#v}"
