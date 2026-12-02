@@ -63,12 +63,23 @@ pub fn load_with_log(env: &LoaderEnv, runner: &dyn Runner, log: &mut dyn Write) 
 
     // Dependencies come from the host module tree mounted at /lib/modules.
     run(runner, log, "modprobe", &["-a", "lru_cache", "libcrc32c"])?;
-    run(
+    if let Err(err) = run(
         runner,
         log,
         "insmod",
         &[&core.to_string_lossy(), "usermode_helper=disabled"],
-    )?;
+    ) {
+        if matches!(&err, LoadError::Command { stderr, .. } if stderr.contains("File exists"))
+            && env.sys_module_dir.join("drbd").is_dir()
+        {
+            let loaded = read_version(&version_file)?;
+            if !loaded.starts_with("9.") {
+                return Err(LoadError::InTreeLoaded(loaded));
+            }
+        } else {
+            return Err(err);
+        }
+    }
     load_transport(env, &dir, runner, log)?;
     let loaded = read_version(&version_file)?;
     Ok(format!("loaded drbd {loaded} for kernel {}", env.kernel_release))
@@ -82,7 +93,15 @@ fn load_transport(env: &LoaderEnv, dir: &Path, runner: &dyn Runner, log: &mut dy
     if !transport.is_file() {
         return Err(LoadError::NoTransport(env.kernel_release.to_string()));
     }
-    run(runner, log, "insmod", &[&transport.to_string_lossy()])
+    match run(runner, log, "insmod", &[&transport.to_string_lossy()]) {
+        Ok(()) => Ok(()),
+        Err(LoadError::Command { stderr, .. })
+            if stderr.contains("File exists") && env.sys_module_dir.join("drbd_transport_tcp").is_dir() =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn read_version(path: &Path) -> Result<String, LoadError> {

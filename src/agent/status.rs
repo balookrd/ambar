@@ -7,8 +7,28 @@ use crate::drbd::status::{ConnectionState, DiskState, ResourceStatus, Role};
 /// Written where DRBD gives no value: the resource is not configured or has no volume 0.
 const UNKNOWN: &str = "Unknown";
 
+/// Upper bound on `status.nodes[].message` stored in etcd so verbose external
+/// command stderr cannot bloat `ReplicatedVolume` objects or watch traffic.
+pub const MAX_STATUS_MESSAGE_BYTES: usize = 2048;
+
+fn truncate_message(message: &str) -> String {
+    if message.len() <= MAX_STATUS_MESSAGE_BYTES {
+        return message.to_string();
+    }
+    const SUFFIX: &str = "...";
+    let mut end = MAX_STATUS_MESSAGE_BYTES - SUFFIX.len();
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&message[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
 /// Entry of this node for status.nodes. `status == None`: the resource is not configured.
 pub fn node_status(node: &str, status: Option<&ResourceStatus>, message: &str) -> NodeStatus {
+    let message = truncate_message(message);
     let Some(st) = status else {
         return NodeStatus {
             name: node.to_string(),
@@ -16,7 +36,7 @@ pub fn node_status(node: &str, status: Option<&ResourceStatus>, message: &str) -
             disk: UNKNOWN.to_string(),
             quorum: false,
             connections: Vec::new(),
-            message: message.to_string(),
+            message,
         };
     };
     let mut connections: Vec<PeerStatus> = st
@@ -46,7 +66,7 @@ pub fn node_status(node: &str, status: Option<&ResourceStatus>, message: &str) -
             .map_or_else(|| UNKNOWN.to_string(), |d| d.disk_state.to_string()),
         quorum: st.quorum(),
         connections,
-        message: message.to_string(),
+        message,
     }
 }
 

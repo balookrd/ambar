@@ -205,3 +205,11 @@ fn a_replica_that_is_still_syncing_is_not_up_to_date() {
     };
     assert!(!all_replicas_up_to_date(&rv_spec(), &status));
 }
+
+#[test]
+fn node_status_truncates_oversized_utf8_message() {
+    let long = "ж".repeat(MAX_STATUS_MESSAGE_BYTES);
+    let ns = node_status("n1", None, &long);
+    assert!(ns.message.len() <= MAX_STATUS_MESSAGE_BYTES);
+    assert!(ns.message.ends_with("..."));
+}

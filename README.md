@@ -74,13 +74,16 @@ The agent continuously monitors DRBD resources, network quorum, and connections 
 - **Stale client cleanup**: When a pod on a `Client` node terminates or is deleted, the agent automatically tears down the DRBD resource (`drbdadm down`) and patches `spec.nodes` to remove the client entry, freeing up the peer slot.
 - **Prometheus metrics**: The agent serves metrics on HTTP port 9770 (`:9770/metrics`).
 
-Agent CLI flags:
-- `--failure-poll-interval <seconds>`: interval between failure loop checks (default: `2s`).
-- `--quorum-grace-period <seconds>`: duration before evicting pods on quorum loss (default: `30s`).
-- `--adjust-attempts <count>`: maximum auto-adjust retries for `StandAlone` (default: `3`).
-- `--adjust-interval <seconds>`: delay between adjust retries (default: `5s`).
-- `--metrics-port <port>`: HTTP port for Prometheus metrics (default: `9770`).
-- `--metrics-bind <ip>`: bind address for metrics (default: `0.0.0.0`).
+Agent CLI flags (`ambar agent`):
+- `--node-name <name>` (env `NODE_NAME`): Kubernetes node name (must match host `uname -n`).
+- `--namespace <ns>` (env `POD_NAMESPACE`, default: `ambar-system`): namespace of `ConfigMap ambar-nodes`.
+- `--csi-socket <path>` (default: `/var/lib/kubelet/plugins/ambar/csi.sock`): CSI gRPC Unix socket path.
+- `--modules-dir <path>` (default: `/opt/ambar/modules`): directory containing bundled DRBD kernel modules.
+- `--volume-group <vg>` (env `VOLUME_GROUP`): LVM Volume Group for direct block storage (omit for sparse-file mode under `/var/lib/rancher/ambar/volumes`).
+- `--quorum-loss-grace-period <seconds>` (default: `30`): duration before evicting pods on quorum loss.
+- `--adjust-attempts <count>` (default: `3`): maximum auto-adjust retries for `StandAlone`.
+- `--adjust-interval <seconds>` (default: `5`): delay between adjust retries.
+- `--metrics-addr <host:port>` (default: `0.0.0.0:9770`): bind address for Prometheus `/metrics` and `/readyz`.
 
 Exported Prometheus metrics:
 - `ambar_node_allocated_bytes{node}`: total allocated volume storage on the node in bytes.
@@ -110,7 +113,7 @@ Phase 4 and Phase 5 validations were conducted on a live 3-node FriendlyElec Nan
 | Broken connections (split-brain) | N/A | **0** | — | Occurred | 0 | **PASS** |
 
 Summary:
-- **Memory footprint**: Driver pods consume only 39–45 MiB anon memory per node (well below the 64 MiB limit and far superior to Longhorn's 145–348 MiB). The k3s server RSS delta is +4.4..+29.1 MiB (vs 180–450 MiB in Longhorn).
+- **Memory footprint**: Driver pods consume only 39–45 MiB anon memory per node (well below the 64 MiB benchmark target and far superior to Longhorn's 145–348 MiB; the DaemonSet sets a 256 MiB memory limit on `ambar` for `mkfs.ext4`/`drbdmeta` peaks and 64 MiB on sidecars). The k3s server RSS delta is +4.4..+29.1 MiB (vs 180–450 MiB in Longhorn).
 - **Replication reliability**: 100% quorum retention and 0 split-brain under continuous 10-minute multi-volume workload.
 - **I/O Latency**: Direct LVM block backend (Phase 5) reduced 4K `fsync` p50 latency to **12.65 ms** on 3 replicas (`ambar-r3`) and **10.03 ms** on 2 replicas + witness (`ambar-r2`), delivering a **2.4x–2.8x speedup** over the Phase 4 loopback baseline (30.28 ms and 27.92 ms) and increasing transaction write IOPS by +127%..+167% (from 32 to 73 IOPS on `ambar-r3`, and from 35 to 93 IOPS on `ambar-r2`). This confirms elimination of the loopback layer and ext4/JBD2 double journaling. Remaining latency is primarily physical flash flush latency of the NVMe SSDs (2.58 ms baseline) replicated synchronously over the network in Protocol C.
 
@@ -231,10 +234,10 @@ only on Linux; on macOS run the suite in a container as well:
 ## Install on the stand
 
 `stand/README.md` describes how to bring up the stand, install the driver from
-`deploy/` with `stand/install.sh` and run the end-to-end check
-`stand/csi-e2e.sh`. The manifests have not been applied outside the stand; on
-another cluster the image and the `ambar-nodes` ConfigMap must be set for that
-cluster (see the comments in `deploy/daemonset.yaml` and
+`deploy/` with `stand/install.sh` and run the end-to-end checks
+(`stand/csi-e2e.sh`, `stand/replica-e2e.sh`, `stand/failure-e2e.sh`). On
+another cluster, substitute the image and prepare the `ambar-nodes` ConfigMap
+for that cluster (see the comments in `deploy/daemonset.yaml` and
 `deploy/examples/nodes-configmap.example.yaml`).
 
 ## Releases

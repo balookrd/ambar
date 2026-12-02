@@ -242,23 +242,34 @@ fn run_agent(
                     shutdown.clone(),
                 )
                 .await;
-                if let Err(ref e) = result {
-                    eprintln!("ambar-agent: the metrics server error: {e}");
+                if result.is_err() {
+                    // Fail fast when /readyz and /metrics cannot bind so the
+                    // DaemonSet rollout does not stall on perpetual 503 probes.
+                    shutdown.cancel();
                 }
                 result
             },
         );
         eprintln!("ambar-agent: stopped");
-        if let Err(e) = metrics_result {
-            eprintln!("ambar-agent: the metrics server error: {e}");
-        }
-        match (agent_result, csi_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(agent_err), Ok(())) => Err(agent_err.into()),
-            (Ok(()), Err(csi_err)) => Err(anyhow::Error::from(csi_err).context("the CSI server stopped")),
-            (Err(agent_err), Err(csi_err)) => {
-                eprintln!("ambar-agent: the CSI server also failed: {csi_err}");
+        match (agent_result, csi_result, metrics_result) {
+            (Ok(()), Ok(()), Ok(())) => Ok(()),
+            (Err(agent_err), csi, metrics) => {
+                if let Err(csi_err) = csi {
+                    eprintln!("ambar-agent: the CSI server also failed: {csi_err}");
+                }
+                if let Err(metrics_err) = metrics {
+                    eprintln!("ambar-agent: the metrics server also failed: {metrics_err}");
+                }
                 Err(agent_err.into())
+            }
+            (Ok(()), Err(csi_err), metrics) => {
+                if let Err(metrics_err) = metrics {
+                    eprintln!("ambar-agent: the metrics server also failed: {metrics_err}");
+                }
+                Err(anyhow::Error::from(csi_err).context("the CSI server stopped"))
+            }
+            (Ok(()), Ok(()), Err(metrics_err)) => {
+                Err(anyhow::Error::from(metrics_err).context("the metrics server stopped"))
             }
         }
     })

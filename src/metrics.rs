@@ -133,7 +133,11 @@ pub fn render_metrics(data: &NodeMetricData<'_>) -> String {
         if let Some(status) = vol.status {
             for conn in &status.connections {
                 let peer_escaped = escape_label(&conn.name);
-                let oos_bytes = conn.peer_devices.first().map_or(0, |d| d.out_of_sync * 1024);
+                let oos_bytes = conn
+                    .peer_devices
+                    .iter()
+                    .find(|d| d.volume == 0)
+                    .map_or(0, |d| d.out_of_sync * 1024);
                 let _ = writeln!(
                     out,
                     "ambar_volume_out_of_sync_bytes{{node=\"{node_escaped}\",peer=\"{peer_escaped}\",volume=\"{vol_escaped}\"}} {oos_bytes}"

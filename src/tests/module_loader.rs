@@ -395,3 +395,29 @@ fn a_log_that_cannot_be_written_does_not_fail_the_load() {
         Ok(format!("loaded drbd 9.3.4 for kernel {KVER}"))
     );
 }
+
+#[test]
+fn insmod_eexist_race_succeeds_when_module_9_is_loaded() {
+    let fx = Fixture::new().with_ko("drbd.ko").with_ko("drbd_transport_tcp.ko");
+    let sys = fx.sys.clone();
+    let runner = FakeRunner::new(move |program, args| {
+        if program == "insmod" && args[0].ends_with("/drbd.ko") {
+            mark_loaded(&sys, "drbd", Some("9.3.4"));
+            return out(1, "", "insmod: ERROR: could not insert module drbd.ko: File exists");
+        }
+        if program == "insmod" {
+            mark_loaded(&sys, "drbd_transport_tcp", None);
+            return out(
+                1,
+                "",
+                "insmod: ERROR: could not insert module drbd_transport_tcp.ko: File exists",
+            );
+        }
+        out(0, "", "")
+    });
+    let mut log = Vec::new();
+    assert_eq!(
+        load_with_log(&fx.env(), &runner, &mut log),
+        Ok(format!("loaded drbd 9.3.4 for kernel {KVER}"))
+    );
+}
