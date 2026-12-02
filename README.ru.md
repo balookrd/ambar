@@ -161,14 +161,28 @@ AST-карту репозитория в `.code-index/` (через `ast-grep`, 
 
 ## Развертывание ambar с LVM-бэкендом
 
-Для работы драйвера на узлах кластера должны быть предварительно настроены:
-1. Загружен модуль ядра `drbd` (версии 9.3+).
-2. Выделена LVM Volume Group (по умолчанию `k3s-vg`).
-3. Подготовлен `ConfigMap ambar-nodes` со списком узлов и емкостями хранилища (пример в [`deploy/nodes-configmap.example.yaml`](deploy/nodes-configmap.example.yaml)).
+Предварительная подготовка на каждом узле кластера:
+1. Отключите штатный модуль ядра `drbd` (`/etc/modprobe.d/ambar-blacklist-drbd.conf` со строками `blacklist drbd` и `install drbd /bin/false`); агент сам загружает поставляемый в образе модуль DRBD 9.3+ при старте. Зафиксируйте пакет ядра (`apt-mark hold linux-image-*`), чтобы автоматические обновления не сломали загрузку модуля до пересборки образа под новый `KVER`.
+2. Создайте LVM Volume Group (по умолчанию `k3s-vg`).
+3. Создайте каталоги на хосте, необходимые для `hostPath`-монтирований (`type: Directory`):
+   ```bash
+   sudo install -d -m 0700 /var/lib/rancher/ambar/volumes
+   sudo install -d -m 0755 /var/lib/rancher/ambar/res
+   ```
+4. Подготовьте `ConfigMap ambar-nodes` в namespace `ambar-system` со списком узлов и ёмкостями хранилища (образец в [`deploy/examples/nodes-configmap.example.yaml`](deploy/examples/nodes-configmap.example.yaml)).
 
-Развертывание DaemonSet и StorageClass:
+Применяйте манифесты по порядку (не применяйте `deploy/daemonset.yaml` без подстановки `AMBAR_IMAGE` и `AMBAR_IMAGE_PULL_POLICY`):
 ```bash
-kubectl apply -f deploy/
+kubectl apply -f deploy/namespace.yaml
+kubectl apply -f deploy/crd.json
+kubectl wait --for=condition=Established crd/replicatedvolumes.ambar.balookrd.github.io --timeout=60s
+kubectl apply -f deploy/csidriver.yaml
+kubectl apply -f deploy/rbac.yaml
+kubectl apply -f path/to/your-ambar-nodes-configmap.yaml
+sed -e 's|^\( *imagePullPolicy:\) AMBAR_IMAGE_PULL_POLICY$|\1 IfNotPresent|' \
+    -e 's|^\( *image:\) AMBAR_IMAGE$|\1 <your-registry>/ambar-drbd:<tag>|' \
+    deploy/daemonset.yaml | kubectl apply -f -
+kubectl apply -f deploy/storageclass.yaml
 ```
 
 ## Требования для образа и стенда
@@ -221,7 +235,7 @@ cargo test
 сквозная проверка `stand/csi-e2e.sh` описаны в `stand/README.md`. Вне стенда
 манифесты не применялись; для другого кластера образ и `ConfigMap ambar-nodes`
 задаются под этот кластер (см. комментарии в `deploy/daemonset.yaml` и
-`deploy/nodes-configmap.example.yaml`).
+`deploy/examples/nodes-configmap.example.yaml`).
 
 ## Релизы
 

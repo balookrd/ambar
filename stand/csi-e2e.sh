@@ -169,6 +169,16 @@ loops_of() {
     for name in "$@"; do pat+=(-e "$name"); done
     grep -F "${pat[@]}" <<<"$listing" || true
 }
+VG="$(stand_volume_group)"
+has_backing() {
+    local node="$1" rv="$2"
+    if [[ -n "$VG" ]]; then
+        [[ -n "$(lvs_of "$node" "$VG" "$rv")" ]]
+    else
+        vm "$node" "test -f $VOL_DIR/$rv.img"
+    fi
+}
+
 rv_of_pvc() {
     local pv
     pv="$(kc get pvc "$1" -o jsonpath='{.spec.volumeName}')"
@@ -391,7 +401,7 @@ echo "time: pod c2 Ready on $ABSENT, $SECONDS s into the run"
 has_member "$RV2" "$HA" Client || fail "$RV2: no Client entry for $HA in spec.nodes after the pod is Running"
 members "$RV2"
 [[ "$(pod_cat c2 /data/f)" == e2e-r2-data ]] || fail "c2 on $ABSENT does not read the data of $RV2"
-vm "$ABSENT" "test ! -e $VOL_DIR/$RV2.img" || fail "$ABSENT has $VOL_DIR/$RV2.img"
+! has_backing "$ABSENT" "$RV2" || fail "$ABSENT unexpectedly has backing storage for $RV2"
 MINOR2="$(rvjp "$RV2" '{.spec.minor}')"
 echo "-- observation 1 on $ABSENT (Client, volume mounted by c2):"
 ag "$ABSENT" "blockdev --getsize64 /dev/drbd$MINOR2; echo rc=\$?; blkid -p -o value -s TYPE /dev/drbd$MINOR2; echo rc=\$?" 2>&1 || true
@@ -594,7 +604,7 @@ kc delete pvc e2e-k --wait=true --timeout=120s >/dev/null
 echo "-- on $KNODE with no agent:"
 files_of "$KNODE" "$RVK"
 [[ -n "$(files_of "$KNODE" "$RVK")" ]] || fail "$KNODE: the files of $RVK are gone before the agent returned"
-vm "$KNODE" "test -f $VOL_DIR/$RVK.img" || fail "$KNODE: $VOL_DIR/$RVK.img is gone before the agent returned"
+has_backing "$KNODE" "$RVK" || fail "$KNODE: backing storage of $RVK is gone before the agent returned"
 restore_agent_placement
 wait_until 180 "the agent pod on $KNODE is not back" '[[ -n "$(agent_pod "$KNODE")" ]]'
 kc -n "$NS" rollout status ds/ambar --timeout=240s >/dev/null
@@ -608,8 +618,8 @@ wait_until 150 "fewer than two error lines with $RVK in the agent log of $KNODE"
 echo "time: two error lines after $WAITED s"
 echo "-- agent log of $KNODE, lines with the volume:"
 kc -n "$NS" logs "$back_pod" -c ambar | grep -F "$RVK"
-vm "$KNODE" "test -f $VOL_DIR/$RVK.img" || fail "$KNODE: $VOL_DIR/$RVK.img was removed by the agent without an object"
-echo "$KNODE keeps $VOL_DIR/$RVK.img"
+has_backing "$KNODE" "$RVK" || fail "$KNODE: backing storage of $RVK was removed by the agent without an object"
+echo "$KNODE keeps backing storage for $RVK"
 echo "-- leftovers of $RVK on all nodes:"
 for n in "${NODES[@]}"; do
     left="$(files_of "$n" "$RVK")"
@@ -624,6 +634,8 @@ for n in "${NODES[@]}"; do
     [[ -z "$left" ]] || fail "$n: files of $RVK are left after ambar remove: $left"
     loops="$(loops_of "$n" "$RVK")"
     [[ -z "$loops" ]] || fail "$n: loop devices of $RVK are left after ambar remove: $loops"
+    lvs="$(lvs_of "$n" "$VG" "$RVK")"
+    [[ -z "$lvs" ]] || fail "$n: LVM LVs of $RVK are left after ambar remove: $lvs"
 done
 kc -n default delete cm ambar-e2e-state >/dev/null
 echo

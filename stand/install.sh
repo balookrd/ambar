@@ -13,12 +13,13 @@
 #   IMAGE         agent image, default ambar-drbd:dev (built by image/build.sh)
 #   PULL_POLICY   imagePullPolicy of the agent, default Never: the image is
 #                 imported into containerd on every node below
-#   VOLUME_GROUP  LVM volume group for backing LVs, default empty (sparse mode)
+#   VOLUME_GROUP  LVM volume group for backing LVs, default k3s-vg
+#                 (set VOLUME_GROUP="" for sparse-file mode)
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 IMAGE="${IMAGE:-ambar-drbd:dev}"
 PULL_POLICY="${PULL_POLICY:-Never}"
-VOLUME_GROUP="${VOLUME_GROUP:-}"
+VOLUME_GROUP="${VOLUME_GROUP-k3s-vg}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEPLOY="$HERE/../deploy"
 DRIVER=ambar.balookrd.github.io
@@ -63,6 +64,10 @@ fi
 # directory, and a hostPath mount of type Directory fails when one is missing.
 for n in "${NODES[@]}"; do
     vm "$n" "install -d -m 0700 /var/lib/rancher/ambar/volumes && install -d -m 0755 /var/lib/rancher/ambar/res"
+    if [[ -n "$VOLUME_GROUP" ]]; then
+        vm "$n" "vgs '$VOLUME_GROUP' >/dev/null 2>&1" \
+            || { echo "FAIL: $n has no LVM volume group '$VOLUME_GROUP' (run stand/k3s.sh or set VOLUME_GROUP='')" >&2; exit 1; }
+    fi
 done
 
 # 2. The toolbox and the agent must not both manage the DRBD resources.

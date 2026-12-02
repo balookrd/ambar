@@ -510,7 +510,8 @@ kc delete pvc fail-pvc --wait=true --timeout=60s >/dev/null
 wait_until 120 "volume $VOL did not delete completely" no_rvs
 echo "ReplicatedVolume $VOL deleted cleanly"
 
-# Check file leftovers and loops on all nodes
+# Check file leftovers, loops and LVM LVs on all nodes
+VG="$(stand_volume_group)"
 for n in "${NODES[@]}"; do
     files="$(vm "$n" "ls -A $VOL_DIR $RES_DIR 2>/dev/null || true")"
     if grep -q "$VOL" <<<"$files"; then
@@ -519,6 +520,10 @@ for n in "${NODES[@]}"; do
     loops="$(vm "$n" "losetup -a 2>/dev/null || true")"
     if grep -q "$VOL" <<<"$loops"; then
         fail "$n: leftover loop device found: $loops"
+    fi
+    lvs="$(lvs_of "$n" "$VG" "$VOL")"
+    if [[ -n "$lvs" ]]; then
+        fail "$n: leftover LVM LV found in $VG: $lvs"
     fi
     h="$(vm_host "$n")"
     if node_is_tainted "$h" "ambar.balookrd.github.io/no-quorum"; then

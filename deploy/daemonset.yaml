@@ -95,6 +95,8 @@ spec:
             - {name: modules, mountPath: /lib/modules, readOnly: true}
             - {name: res, mountPath: /etc/drbd.d}
             - {name: run-lvm, mountPath: /run/lvm}
+            - {name: lvm-backup, mountPath: /etc/lvm/backup}
+            - {name: lvm-archive, mountPath: /etc/lvm/archive}
             # Mount exactly the volumes directory, at the same path as on the
             # host: not a parent directory, not another path. After a pod is
             # replaced, the kernel lists the backing file of a loop device
@@ -164,9 +166,14 @@ spec:
           hostPath: {path: /dev}
         - name: modules
           hostPath: {path: /lib/modules}
-        # Host /run/lvm is needed for LVM2 device-mapper locks and lvmetad/dm state.
+        # Host /run/lvm is needed for LVM2 device-mapper locks and dm state;
+        # /etc/lvm/{backup,archive} persists LVM metadata backups on the host.
         - name: run-lvm
           hostPath: {path: /run/lvm, type: DirectoryOrCreate}
+        - name: lvm-backup
+          hostPath: {path: /etc/lvm/backup, type: DirectoryOrCreate}
+        - name: lvm-archive
+          hostPath: {path: /etc/lvm/archive, type: DirectoryOrCreate}
         # The install step creates both directories on every node: the agent
         # does not create the volumes directory and stops if it is missing.
         - name: res

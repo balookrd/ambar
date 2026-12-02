@@ -102,3 +102,25 @@ tb() {
     fi
     kc -n ambar-spike exec "$pod" -- bash -c "$*"
 }
+
+# stand_volume_group: returns the LVM volume group configured on ds/ambar (empty
+# when the driver runs in sparse-file mode).
+stand_volume_group() {
+    local arg
+    for arg in $(kc -n ambar-system get ds ambar -o jsonpath='{.spec.template.spec.containers[0].args[*]}' 2>/dev/null || true); do
+        if [[ "$arg" == --volume-group=* ]]; then
+            printf '%s\n' "${arg#--volume-group=}"
+            return 0
+        fi
+    done
+}
+
+# lvs_of <node> <vg> <name>...: LV names in <vg> matching any of <name>...
+lvs_of() {
+    local node="$1" vg="$2"; shift 2
+    [[ -n "$vg" ]] || return 0
+    local listing pat=() name
+    listing="$(vm "$node" "lvs --noheadings -o lv_name '$vg' 2>/dev/null || true")" || return 1
+    for name in "$@"; do pat+=(-e "$name"); done
+    grep -F "${pat[@]}" <<<"$listing" || true
+}

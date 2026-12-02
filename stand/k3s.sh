@@ -15,7 +15,32 @@ first_ip="$(vm_ip "$first")"
 for n in "${NODES[@]}"; do
     printf 'blacklist drbd\ninstall drbd /bin/false\n' \
         | vm_put "$n" /etc/modprobe.d/ambar-blacklist-drbd.conf
-    vm "$n" "command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl >/dev/null; }"
+    vm "$n" "command -v curl >/dev/null && command -v vgcreate >/dev/null || { apt-get update -qq && apt-get install -y -qq curl lvm2 >/dev/null; }"
+    # Provision a persistent 10 GiB loop-backed LVM volume group `k3s-vg` on
+    # every stand node so the default LVM backend is exercised end-to-end.
+    cat <<'EOF' | vm_put "$n" /etc/systemd/system/ambar-stand-vg.service
+[Unit]
+Description=Attach stand LVM loop PV and activate k3s-vg
+DefaultDependencies=no
+After=local-fs.target
+Before=k3s.service k3s-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -euo pipefail -c '\
+  img=/var/lib/ambar-stand-pv.img; \
+  if ! test -f "$img"; then truncate -s 10G "$img"; fi; \
+  dev="$(losetup -j "$img" | cut -d: -f1 | head -n1)"; \
+  if [ -z "$dev" ]; then dev="$(losetup --find --show "$img")"; fi; \
+  if ! pvs "$dev" >/dev/null 2>&1; then pvcreate -ff -y "$dev"; fi; \
+  if ! vgs k3s-vg >/dev/null 2>&1; then vgcreate k3s-vg "$dev"; fi; \
+  vgchange -ay k3s-vg'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    vm "$n" "systemctl daemon-reload && systemctl enable --now ambar-stand-vg.service"
 done
 
 # The first node is installed before the loop: the others need its token.

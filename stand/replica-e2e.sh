@@ -485,11 +485,13 @@ pod_gone writer2
 kc delete pvc replica-vol replica-vol-2gi --wait=true --timeout=120s >/dev/null
 wait_until 180 "volumes still present after PVC deletion" no_rvs
 
+VG="$(stand_volume_group)"
 for n in "${NODES[@]}"; do
     [[ -z "$(files_of "$n" "$VOL" "$VOL2")" ]] || fail "$n still has volume files after deletion"
     [[ -z "$(loops_of "$n" "$VOL" "$VOL2")" ]] || fail "$n still has loop devices after deletion"
+    [[ -z "$(lvs_of "$n" "$VG" "$VOL" "$VOL2")" ]] || fail "$n still has LVM LVs in $VG after deletion"
 done
-echo "all volume files and loop devices cleanly removed on all 4 nodes"
+echo "all volume files, loop devices, and LVM LVs cleanly removed on all ${#NODES[@]} nodes"
 
 # --- i ------------------------------------------------------------------------
 

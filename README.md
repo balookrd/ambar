@@ -161,14 +161,28 @@ On bare-metal clusters (such as the FriendlyElec NanoPi R5C target setup), nodes
 
 ## Deploying ambar with LVM backend
 
-Prerequisites on cluster nodes:
-1. `drbd` kernel module loaded (version 9.3+).
-2. LVM Volume Group provisioned (defaults to `k3s-vg`).
-3. Node storage capacity configured via `ConfigMap ambar-nodes` (see [`deploy/nodes-configmap.example.yaml`](deploy/nodes-configmap.example.yaml)).
+Prerequisites on every cluster node:
+1. Blacklist the in-tree `drbd` kernel module (`/etc/modprobe.d/ambar-blacklist-drbd.conf` with `blacklist drbd` and `install drbd /bin/false`); the agent loads the bundled DRBD 9.3+ module at startup. Pin the host kernel package (`apt-mark hold linux-image-*`) so unattended upgrades do not break module loading before rebuilding the image for the new `KVER`.
+2. Provision an LVM Volume Group (defaults to `k3s-vg`).
+3. Create the host directories required by the `hostPath` (`type: Directory`) mounts:
+   ```bash
+   sudo install -d -m 0700 /var/lib/rancher/ambar/volumes
+   sudo install -d -m 0755 /var/lib/rancher/ambar/res
+   ```
+4. Prepare `ConfigMap ambar-nodes` in `ambar-system` with your cluster nodes and capacities (based on [`deploy/examples/nodes-configmap.example.yaml`](deploy/examples/nodes-configmap.example.yaml)).
 
-Deploy the DaemonSet and StorageClasses:
+Apply the manifests in order (do **not** apply `deploy/daemonset.yaml` verbatim without substituting `AMBAR_IMAGE` and `AMBAR_IMAGE_PULL_POLICY`):
 ```bash
-kubectl apply -f deploy/
+kubectl apply -f deploy/namespace.yaml
+kubectl apply -f deploy/crd.json
+kubectl wait --for=condition=Established crd/replicatedvolumes.ambar.balookrd.github.io --timeout=60s
+kubectl apply -f deploy/csidriver.yaml
+kubectl apply -f deploy/rbac.yaml
+kubectl apply -f path/to/your-ambar-nodes-configmap.yaml
+sed -e 's|^\( *imagePullPolicy:\) AMBAR_IMAGE_PULL_POLICY$|\1 IfNotPresent|' \
+    -e 's|^\( *image:\) AMBAR_IMAGE$|\1 <your-registry>/ambar-drbd:<tag>|' \
+    deploy/daemonset.yaml | kubectl apply -f -
+kubectl apply -f deploy/storageclass.yaml
 ```
 
 ## Requirements for the image and the stand
@@ -221,7 +235,7 @@ only on Linux; on macOS run the suite in a container as well:
 `stand/csi-e2e.sh`. The manifests have not been applied outside the stand; on
 another cluster the image and the `ambar-nodes` ConfigMap must be set for that
 cluster (see the comments in `deploy/daemonset.yaml` and
-`deploy/nodes-configmap.example.yaml`).
+`deploy/examples/nodes-configmap.example.yaml`).
 
 ## Releases
 

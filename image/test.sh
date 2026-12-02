@@ -22,8 +22,12 @@ admver="$(run "drbdadm --version | sed -n 's/^DRBDADM_VERSION=//p'")"
 [[ "$admver" == 9.35.0 ]] || fail "drbdadm version: $admver"
 
 run "grep -q 'usage-count no' /etc/drbd.conf" || fail "usage-count is not disabled"
-run "command -v losetup mkfs.ext4 blkid mount umount modprobe insmod drbdadm drbdsetup drbdmeta >/dev/null" \
+run "command -v losetup mkfs.ext4 blkid mount umount modprobe insmod drbdadm drbdsetup drbdmeta lvcreate lvs lvremove blkdiscard wipefs tini >/dev/null" \
   || fail "host tools are missing"
+run "lvm config activation/udev_sync | grep -q 'udev_sync=0'" \
+  || fail "lvm udev_sync is not disabled"
+run "lvm config devices/global_filter | grep -qF 'r|^/dev/drbd|'" \
+  || fail "lvm global_filter does not reject /dev/drbd*"
 # The agent formats a volume with `mkfs.ext4 -q -E nodiscard <device>` (options
 # of the code: -q, -E nodiscard); the type is read with `blkid -p -o value -s
 # TYPE`. -F is used here only because the target is a plain scratch file, not a

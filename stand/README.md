@@ -202,6 +202,7 @@ stand/install.sh
 |---|---|---|
 | `IMAGE` | `ambar-drbd:dev` | Образ агента; подставляется в `deploy/daemonset.yaml` вместо `AMBAR_IMAGE` |
 | `PULL_POLICY` | `Never` | `imagePullPolicy` агента; подставляется вместо `AMBAR_IMAGE_PULL_POLICY` |
+| `VOLUME_GROUP` | `k3s-vg` | Группа томов LVM для томов ambar (`stand/k3s.sh` создаёт `k3s-vg` на каждом узле). Укажите `VOLUME_GROUP=""` для режима sparse-файлов |
 
 На кластере без стенда подставьте оба значения сами (образ должен лежать в
 реестре, который видят узлы):
@@ -213,7 +214,7 @@ sed -e 's|AMBAR_IMAGE_PULL_POLICY|IfNotPresent|' \
 ```
 
 `ConfigMap ambar-nodes` на таком кластере создаётся по образцу
-`deploy/nodes-configmap.example.yaml`.
+`deploy/examples/nodes-configmap.example.yaml`.
 
 Удаление:
 
