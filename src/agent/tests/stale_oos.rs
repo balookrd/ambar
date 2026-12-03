@@ -156,10 +156,17 @@ fn ignores_primary_local_role_no_quorum_inconsistent_or_active_resync() {
     assert!(tracker.check(&no_quorum, t0).is_empty());
     assert!(tracker.check(&no_quorum, t0 + Duration::from_secs(60)).is_empty());
 
-    // Local disk Inconsistent -> never reconnect.
-    let inconsistent = resource(Role::Secondary, DiskState::Inconsistent, true, stale_conn);
+    // Local disk Inconsistent with Established + peer UpToDate (aborted resync) -> reconnects.
+    let inconsistent = resource(Role::Secondary, DiskState::Inconsistent, true, stale_conn.clone());
     assert!(tracker.check(&inconsistent, t0).is_empty());
-    assert!(tracker.check(&inconsistent, t0 + Duration::from_secs(60)).is_empty());
+    let actions = tracker.check(&inconsistent, t0 + Duration::from_secs(10));
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].peer_node_id, 0);
+
+    // Local disk Diskless (client) -> never reconnect.
+    let diskless = resource(Role::Secondary, DiskState::Diskless, true, stale_conn);
+    assert!(tracker.check(&diskless, t0).is_empty());
+    assert!(tracker.check(&diskless, t0 + Duration::from_secs(60)).is_empty());
 
     // Active SyncTarget -> never reconnect.
     let syncing = resource(

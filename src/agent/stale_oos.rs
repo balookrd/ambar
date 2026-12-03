@@ -7,11 +7,13 @@
 //! non-zero `out-of-sync` bitmap tail remains stuck indefinitely because DRBD
 //! does not restart resync on an already `Established` connection.
 //!
-//! When a `Secondary` resource has a local `UpToDate` disk with quorum and a
-//! `Connected` / `Established` peer with `peer-disk: UpToDate` keeps a
-//! non-decreasing `out-of-sync > 0` longer than the grace period, this tracker
-//! requests a targeted `drbdsetup disconnect` + `drbdsetup connect` for that
-//! peer. Primary nodes are never disconnected.
+//! When a `Secondary` resource has a diskful local device (`UpToDate`,
+//! `Inconsistent`, or `Outdated`) with quorum and a `Connected` / `Established`
+//! peer with `peer-disk: UpToDate` keeps a non-decreasing `out-of-sync > 0`
+//! longer than the grace period (including after DRBD aborts a resync on
+//! `My sync source became a weak node`), this tracker requests a targeted
+//! `drbdsetup disconnect` + `drbdsetup connect` for that peer. Primary nodes
+//! are never disconnected.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -69,9 +71,14 @@ impl StaleOutOfSyncTracker {
     /// Evaluates `res` at `now` and returns peers that need a reconnect.
     pub fn check(&mut self, res: &ResourceStatus, now: Instant) -> Vec<StalePeer> {
         let local_ready = res.role == Role::Secondary
-            && res
-                .device()
-                .is_some_and(|d| !d.client && d.disk_state == DiskState::UpToDate && d.quorum);
+            && res.device().is_some_and(|d| {
+                !d.client
+                    && matches!(
+                        d.disk_state,
+                        DiskState::UpToDate | DiskState::Inconsistent | DiskState::Outdated
+                    )
+                    && d.quorum
+            });
 
         if !local_ready {
             self.forget(&res.name);
