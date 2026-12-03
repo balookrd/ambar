@@ -209,6 +209,8 @@ fn run_agent(
             metrics: Default::default(),
             is_tainted: Arc::new(AtomicBool::new(false)),
             staging: Default::default(),
+            broken_fs: Default::default(),
+            fs_health: Default::default(),
         });
         let shutdown = CancellationToken::new();
         tokio::spawn(cancel_on_signal(shutdown.clone()));

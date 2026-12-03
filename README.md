@@ -11,7 +11,7 @@ single Rust binary running as a DaemonSet.
 | Part | State |
 |---|---|
 | Design spec | brought in line with the code of phase 3; open questions listed at its end |
-| Image with a prebuilt DRBD 9.3.4 module and drbd-utils 9.35.0 | builds, has tests |
+| Image with a prebuilt DRBD 9.3.5 module and drbd-utils 9.35.0 | builds, has tests |
 | Test stand: four Lima VMs with k3s | scripts in `stand/` |
 | DRBD 9 failure experiments on the stand | recorded with raw outputs |
 | CSI driver | creates, mounts and deletes volumes through PVCs on the stand (`stand/csi-e2e.sh`); handles node and network failures (`stand/failure-e2e.sh`) |
@@ -72,6 +72,7 @@ The agent continuously monitors DRBD resources, network quorum, and connections 
 - **Quorum loss & pod eviction**: If a mounted volume loses DRBD quorum, the node is immediately tainted with `ambar.balookrd.github.io/no-quorum:NoSchedule`. If quorum is not recovered within the grace period (30s), the agent deletes the local pods using the volume to allow Kubernetes to reschedule them onto a healthy node with quorum.
 - **Auto-reconnect & split-brain**: When a DRBD connection enters `StandAlone` on a Secondary node, the agent executes `drbdadm adjust` every 5s (up to 3 attempts). If the connection reconnects (`Connected`), the disk resyncs to `UpToDate`. If it remains `StandAlone` after 3 attempts, the gauge `ambar_volume_manual_check_needed` is set to `1` indicating manual resolution is required (and resets to `0` once connected).
 - **Stale out-of-sync recovery**: When a `Secondary` node has a local disk (`UpToDate`, `Inconsistent`, or `Outdated`) with quorum and a `Connected` / `Established` peer with `peer-disk: UpToDate` keeps a non-decreasing `out-of-sync > 0` for over 60s (e.g., a leftover bitmap tail or an aborted resync after a multi-node reboot), the agent automatically runs `drbdsetup disconnect` + `drbdsetup connect` for that peer (up to 3 attempts with a 2m cooldown). Primary nodes are never disconnected.
+- **ext4 error / aborted journal recovery**: If a mounted `Primary` volume records a new ext4 error in `/sys/fs/ext4/drbd<minor>` (for example, an aborted journal after a brief quorum loss shorter than the eviction grace period), the agent evicts local pods once quorum is available and cleanly remounts the staging `globalmount` (triggering ext4 journal replay) in `NodePublishVolume` if the replacement pod lands on the same node.
 - **Stale client cleanup**: When a pod on a `Client` node terminates or is deleted, the agent automatically tears down the DRBD resource (`drbdadm down`) and patches `spec.nodes` to remove the client entry, freeing up the peer slot.
 - **Prometheus metrics**: The agent serves metrics on HTTP port 9770 (`:9770/metrics`).
 

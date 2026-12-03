@@ -995,6 +995,12 @@ impl NodeService {
         self.mount_raw(move |m| m.unmount(&staging))
             .await
             .map_err(mount_status)?;
+        self.agent.clear_fs_broken(&volume);
+        self.agent
+            .fs_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(&volume);
         let Some(object) = self
             .agent
             .volumes
@@ -1116,6 +1122,41 @@ impl NodeService {
                 entry.fstype,
                 device.display()
             )));
+        }
+        // If ext4 suffered an aborted journal / read-only remount (e.g. brief
+        // quorum loss) and kubelet rescheduled the replacement pod onto this
+        // same node without calling NodeUnstageVolume, remount the globalmount
+        // cleanly (triggering journal replay) when no other pod mounts use it.
+        if self.agent.is_fs_broken(&volume) {
+            let staging_remount = staging.clone();
+            let device_remount = device.clone();
+            let remounted = self
+                .mount_raw(move |m| {
+                    let resolved = resolve(&staging_remount)?;
+                    let entries = m.entries()?;
+                    let dev_str = device_remount.to_string_lossy();
+                    let other_mounts = entries.iter().any(|e| e.source == dev_str && e.target != resolved);
+                    if other_mounts {
+                        return Ok(false);
+                    }
+                    m.unmount(&staging_remount)?;
+                    m.mount_device(&device_remount, &staging_remount)?;
+                    Ok(true)
+                })
+                .await
+                .map_err(mount_status)?;
+            if remounted {
+                self.agent.clear_fs_broken(&volume);
+                self.agent
+                    .fs_health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget(&volume);
+                (self.log)(&format!(
+                    "ambar-node: NodePublishVolume: volume {volume:?}: cleanly remounted staging path {} after ext4 error",
+                    staging.display()
+                ));
+            }
         }
         let target_clone = target.clone();
         tokio::task::spawn_blocking(move || std::fs::create_dir_all(&target_clone))

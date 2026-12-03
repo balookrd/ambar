@@ -6,6 +6,7 @@
 
 pub mod cleanup;
 pub mod decide;
+pub mod fs_health;
 pub mod kube;
 pub mod local;
 pub mod metrics_server;

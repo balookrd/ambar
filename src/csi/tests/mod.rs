@@ -43,6 +43,8 @@ fn services(ready: bool) -> Services {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
     Services {
         identity: IdentityService {

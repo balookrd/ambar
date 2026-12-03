@@ -184,6 +184,8 @@ async fn snapshot_busy_or_mounted_skips_status_and_pod_list() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     };
 
     let spec = spec_with_nodes(vec![
@@ -229,6 +231,8 @@ fn test_agent(node: &str) -> (Agent, Arc<FakeVolumes>, tempfile::TempDir) {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     };
     (agent, volumes, tmp)
 }

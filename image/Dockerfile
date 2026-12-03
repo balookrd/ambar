@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG KVER=6.12.116+deb13-arm64
-ARG DRBD_TAG=drbd-9.3.4
+ARG DRBD_TAG=drbd-9.3.5
 ARG UTILS_TAG=v9.35.0
 
 # --- kernel module -----------------------------------------------------------

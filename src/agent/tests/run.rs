@@ -113,6 +113,8 @@ fn env_sharing(node: &str, runner: FakeRunner, volumes_dir_exists: bool, volumes
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
     Env {
         paths,
@@ -4442,6 +4444,8 @@ async fn prove_pending_metadata_uses_real_minor_and_runs_under_flock() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
 
     assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Kept);
@@ -4583,6 +4587,8 @@ async fn finish_retire_retries_replace_members_on_conflict() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
 
     assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::Progress);
@@ -4619,6 +4625,8 @@ async fn clean_diskless_refuses_to_remove_inactive_lvm_volume() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
 
     assert_eq!(
@@ -4659,6 +4667,8 @@ async fn clean_diskless_defers_when_resource_is_open_or_primary() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
 
     assert_eq!(agent.reconcile_one(VOLUME).await.unwrap(), Outcome::KeptDrbd);
@@ -4778,6 +4788,8 @@ async fn reconcile_one_and_destructive_cached_pass_read_live_object() {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
 
     // 1. CSI path (`reconcile_one`) must read live and apply the volume despite empty cache.

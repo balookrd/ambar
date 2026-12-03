@@ -378,6 +378,8 @@ fn env_for(node: &str) -> Env {
         metrics: Default::default(),
         is_tainted: Arc::new(AtomicBool::new(false)),
         staging: Default::default(),
+        broken_fs: Default::default(),
+        fs_health: Default::default(),
     });
     let mut svc = NodeService::new(agent, Arc::new(FakeNodes(Ok(cluster(&[100 * GIB; 4])))));
     svc.mountinfo = mountinfo;

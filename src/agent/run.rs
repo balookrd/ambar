@@ -176,6 +176,7 @@ use crate::metrics::{MetricsHolder, NodeMetricData, VolumeMetricData, render_met
 
 use super::cleanup::{self, CleanupTracker, DEFAULT_CLEANUP_INTERVAL};
 use super::decide::{Local, ObjectView, Refusal, Task, decide};
+use super::fs_health::{Ext4Errors, FsHealthAction, FsHealthTracker, read_ext4_errors};
 use super::kube::{ApiError, EDIT_ATTEMPTS, Volumes, conflict_backoff, mounted_pod_uids_by_volume};
 use super::local::{file_state, local, local_volumes, loops_holding, synced_marker_present};
 use super::quorum::{QuorumTracker, VolumeQuorumCheck, check_volume_quorum};
@@ -285,6 +286,10 @@ pub struct Agent {
     pub metrics: MetricsHolder,
     pub is_tainted: Arc<AtomicBool>,
     pub staging: Arc<Mutex<HashMap<String, usize>>>,
+    /// Volumes whose mounted ext4 reported an error (e.g. aborted journal after
+    /// brief quorum loss) and must be cleanly remounted before reuse.
+    pub broken_fs: Arc<Mutex<HashSet<String>>>,
+    pub fs_health: Arc<Mutex<FsHealthTracker>>,
 }
 
 /// RAII-гарда активного `NodeStageVolume` для тома. Пока хотя бы одна гарда
@@ -665,6 +670,24 @@ impl Agent {
     pub fn is_staging(&self, volume: &str) -> bool {
         let map = self.staging.lock().unwrap_or_else(|e| e.into_inner());
         map.get(volume).copied().unwrap_or(0) > 0
+    }
+
+    pub fn mark_fs_broken(&self, volume: &str) {
+        self.broken_fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(volume.to_string());
+    }
+
+    pub fn clear_fs_broken(&self, volume: &str) {
+        self.broken_fs.lock().unwrap_or_else(|e| e.into_inner()).remove(volume);
+    }
+
+    pub fn is_fs_broken(&self, volume: &str) -> bool {
+        self.broken_fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(volume)
     }
 
     /// Runs blocking node-level work off the async threads.
@@ -1906,7 +1929,27 @@ impl Agent {
             }
         }
 
-        // 3. Quorum loss tracking and pod eviction (R33)
+        // 3. Quorum loss tracking and pod eviction (R33) + ext4 aborted-journal recovery
+        let minors: Vec<(String, u32)> = statuses
+            .iter()
+            .filter_map(|s| {
+                let is_mounted = s.role == Role::Primary || s.devices.iter().any(|d| d.open);
+                if !is_mounted {
+                    return None;
+                }
+                s.device().filter(|d| !d.client).map(|d| (s.name.clone(), d.minor))
+            })
+            .collect();
+        let ext4_errors_by_volume: HashMap<String, Option<Ext4Errors>> = tokio::task::spawn_blocking(move || {
+            let sys = Path::new("/sys");
+            minors
+                .into_iter()
+                .map(|(name, minor)| (name, read_ext4_errors(sys, minor)))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
         for status in &statuses {
             let is_mounted = status.role == Role::Primary || status.devices.iter().any(|d| d.open);
             let has_quorum = status.quorum();
@@ -1925,7 +1968,55 @@ impl Agent {
                     status.name
                 );
             }
+
+            if !is_mounted {
+                self.clear_fs_broken(&status.name);
+            }
+            let current_ext4 = ext4_errors_by_volume.get(&status.name).copied().flatten();
+            let fs_action = self.fs_health.lock().unwrap_or_else(|e| e.into_inner()).check(
+                &status.name,
+                is_mounted,
+                has_quorum,
+                current_ext4,
+            );
+            if let FsHealthAction::EvictPods {
+                prev_errors,
+                curr_errors,
+            } = fs_action
+            {
+                self.mark_fs_broken(&status.name);
+                match self
+                    .volumes
+                    .delete_node_pods_for_volume(&self.node, &status.name, mounted_uids)
+                    .await
+                {
+                    Ok(_) => {
+                        let minor = status.device().map_or(0, |d| d.minor);
+                        log_info(
+                            &status.name,
+                            format!(
+                                "evicted pods after ext4 error on drbd{minor} (errors {prev_errors} -> {curr_errors}) \
+                                 to force clean remount"
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.fs_health
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retry_eviction(&status.name);
+                        eprintln!(
+                            "ambar-agent: warning: volume {:?}: failed to evict pods after ext4 error: {e}",
+                            status.name
+                        );
+                    }
+                }
+            }
         }
+        self.fs_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_volumes(&active_volumes);
 
         // 4. Stale Client cleanup without pods (R36), debounced via CleanupTracker
         if self.ready.load(Ordering::Acquire)
