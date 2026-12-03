@@ -179,6 +179,7 @@ use super::decide::{Local, ObjectView, Refusal, Task, decide};
 use super::kube::{ApiError, EDIT_ATTEMPTS, Volumes, conflict_backoff, mounted_pod_uids_by_volume};
 use super::local::{file_state, local, local_volumes, loops_holding, synced_marker_present};
 use super::quorum::{QuorumTracker, VolumeQuorumCheck, check_volume_quorum};
+use super::stale_oos::StaleOutOfSyncTracker;
 use super::standalone::StandaloneTracker;
 use super::status::node_status;
 use super::taint::{DEFAULT_TAINT_RESYNC_INTERVAL, TaintTracker, reconcile_node_taint};
@@ -1713,13 +1714,16 @@ impl Agent {
     /// Single evaluation of node-level failure checks and metrics:
     /// 1. Taints node with no-quorum if any mounted volume lost quorum, or removes taint if quorum intact.
     /// 2. Evicts pods for volumes whose quorum loss grace period expired.
-    /// 3. Auto-adjusts Secondary connections in StandAlone (up to max attempts).
+    /// 3. Auto-adjusts Secondary connections in StandAlone (up to max attempts)
+    ///    and reconnects Secondary peers stuck with non-decreasing `out-of-sync > 0`
+    ///    on an `Established` / `UpToDate` link.
     /// 4. Cleans up stale Client entries without pods.
     /// 5. Renders and stores latest Prometheus metrics.
     pub async fn tick_failures(
         &self,
         quorum_tracker: &mut QuorumTracker,
         standalone_tracker: &mut StandaloneTracker,
+        stale_oos_tracker: &mut StaleOutOfSyncTracker,
         taint_tracker: &mut TaintTracker,
         cleanup_tracker: &mut CleanupTracker,
         now: std::time::Instant,
@@ -1788,12 +1792,59 @@ impl Agent {
                     }
                 }
             }
+
+            let stale_peers = stale_oos_tracker.check(status, now);
+            for peer in stale_peers {
+                let vol_name = status.name.clone();
+                let peer_node_id = peer.peer_node_id;
+                let vg = self.options.volume_group.clone();
+                let reconnected = self
+                    .blocking(move |paths, runner| {
+                        let reconciler = Reconciler {
+                            paths,
+                            runner,
+                            volume_group: vg,
+                        };
+                        let _file_lock = match reconciler.lock_volume(&vol_name) {
+                            Ok(l) => l,
+                            Err(e) => return Err(format!("cannot acquire volume lock: {e}")),
+                        };
+                        let drbd = Drbd::new(runner);
+                        drbd.disconnect_peer(&vol_name, peer_node_id)
+                            .map_err(|e| format!("cannot disconnect peer {peer_node_id} on {vol_name}: {e}"))?;
+                        drbd.connect_peer(&vol_name, peer_node_id)
+                            .map_err(|e| format!("cannot reconnect peer {peer_node_id} on {vol_name}: {e}"))?;
+                        Ok(())
+                    })
+                    .await;
+                match reconnected {
+                    Ok(Ok(())) => {
+                        log_info(
+                            &status.name,
+                            format!(
+                                "reconnected stale out-of-sync peer {} (node-id {}, {} KiB, attempt {})",
+                                peer.peer_name, peer.peer_node_id, peer.out_of_sync_kib, peer.attempt
+                            ),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("ambar-agent: warning: volume {:?}: {e}", status.name);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ambar-agent: warning: volume {:?}: blocking task failed: {e}",
+                            status.name
+                        );
+                    }
+                }
+            }
         }
 
         // Prune vanished volumes from in-memory trackers after successful status read.
         let active_volumes: HashSet<&str> = statuses.iter().map(|s| s.name.as_str()).collect();
         quorum_tracker.retain_volumes(&active_volumes);
         standalone_tracker.retain_volumes(&active_volumes);
+        stale_oos_tracker.retain_volumes(&active_volumes);
 
         // Publish Prometheus metrics immediately from local DRBD status before
         // any API calls that may time out during network isolation.
@@ -1901,6 +1952,7 @@ impl Agent {
         let mut quorum_tracker = QuorumTracker::new(self.options.quorum_loss_grace_period);
         let mut standalone_tracker =
             StandaloneTracker::new(self.options.adjust_attempts as usize, self.options.adjust_interval);
+        let mut stale_oos_tracker = StaleOutOfSyncTracker::default();
         let mut taint_tracker = TaintTracker::new(DEFAULT_TAINT_RESYNC_INTERVAL);
         let mut cleanup_tracker =
             CleanupTracker::with_initial_delay(DEFAULT_CLEANUP_INTERVAL, std::time::Instant::now());
@@ -1915,6 +1967,7 @@ impl Agent {
                         .tick_failures(
                             &mut quorum_tracker,
                             &mut standalone_tracker,
+                            &mut stale_oos_tracker,
                             &mut taint_tracker,
                             &mut cleanup_tracker,
                             now,

@@ -13,6 +13,7 @@ pub mod nodes;
 pub mod quorum;
 pub mod replica_cmd;
 pub mod run;
+pub mod stale_oos;
 pub mod standalone;
 pub mod status;
 pub mod taint;

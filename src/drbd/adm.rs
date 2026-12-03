@@ -400,6 +400,20 @@ impl<'a> Drbd<'a> {
         self.checked("drbdsetup", &["down", volume])
     }
 
+    /// Disconnects a single peer connection directly in the kernel via
+    /// `drbdsetup disconnect <volume> <peer_node_id>`.
+    pub fn disconnect_peer(&self, volume: &str, peer_node_id: u32) -> Result<(), DrbdError> {
+        let peer_id = peer_node_id.to_string();
+        self.checked("drbdsetup", &["disconnect", volume, &peer_id])
+    }
+
+    /// Reconnects a single peer connection directly in the kernel via
+    /// `drbdsetup connect <volume> <peer_node_id>`.
+    pub fn connect_peer(&self, volume: &str, peer_node_id: u32) -> Result<(), DrbdError> {
+        let peer_id = peer_node_id.to_string();
+        self.checked("drbdsetup", &["connect", volume, &peer_id])
+    }
+
     /// Declares all copies of a brand-new volume identical, so DRBD does not
     /// copy an empty device across the network. Run on one node only: the
     /// leader (lowest `nodeId` among the nodes with a copy), only when

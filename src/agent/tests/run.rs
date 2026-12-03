@@ -3478,6 +3478,7 @@ async fn tick_failures_taints_and_untaints_node_based_on_mounted_volume_quorum()
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let now = std::time::Instant::now();
@@ -3487,6 +3488,7 @@ async fn tick_failures_taints_and_untaints_node_based_on_mounted_volume_quorum()
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             now,
@@ -3526,6 +3528,7 @@ async fn tick_failures_taints_and_untaints_node_based_on_mounted_volume_quorum()
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             now,
@@ -3568,6 +3571,7 @@ async fn tick_failures_fails_closed_when_read_all_statuses_fails() {
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let now = std::time::Instant::now();
@@ -3577,6 +3581,7 @@ async fn tick_failures_fails_closed_when_read_all_statuses_fails() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             now,
@@ -3593,6 +3598,7 @@ async fn tick_failures_fails_closed_when_read_all_statuses_fails() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             now,
@@ -3632,6 +3638,7 @@ async fn tick_failures_evicts_pods_after_grace_period() {
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let t0 = std::time::Instant::now();
@@ -3660,6 +3667,7 @@ async fn tick_failures_evicts_pods_after_grace_period() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0,
@@ -3673,6 +3681,7 @@ async fn tick_failures_evicts_pods_after_grace_period() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(10),
@@ -3686,6 +3695,7 @@ async fn tick_failures_evicts_pods_after_grace_period() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(31),
@@ -3707,6 +3717,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let t0 = std::time::Instant::now();
@@ -3716,6 +3727,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0,
@@ -3738,6 +3750,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(5),
@@ -3757,6 +3770,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(10),
@@ -3770,6 +3784,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(15),
@@ -3793,6 +3808,7 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(20),
@@ -3805,6 +3821,59 @@ async fn tick_failures_auto_adjusts_standalone_and_sets_split_brain_metric() {
             .metrics
             .get()
             .contains("ambar_volume_manual_check_needed{node=\"lima-dv-1\",volume=\"spike\"} 0")
+    );
+}
+
+#[tokio::test]
+async fn tick_failures_reconnects_stale_out_of_sync_peer() {
+    let status = Arc::new(Mutex::new(kernel_json(DV1, |s| {
+        s["role"] = json!("Secondary");
+        s["devices"][0]["disk-state"] = json!("UpToDate");
+        s["devices"][0]["quorum"] = json!(true);
+        s["connections"][0]["connection-state"] = json!("Connected");
+        s["connections"][0]["peer-node-id"] = json!(1);
+        s["connections"][0]["peer_devices"][0]["replication-state"] = json!("Established");
+        s["connections"][0]["peer_devices"][0]["peer-disk-state"] = json!("UpToDate");
+        s["connections"][0]["peer_devices"][0]["out-of-sync"] = json!(32);
+    })));
+    let e = env(DV1, node_with_status(status.clone(), true));
+    let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
+    let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker =
+        crate::agent::stale_oos::StaleOutOfSyncTracker::new(Duration::from_secs(60), Duration::from_secs(120), 3);
+    let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
+    let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
+    let t0 = std::time::Instant::now();
+
+    // First tick records the stale out-of-sync without disconnecting yet.
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            t0,
+        )
+        .await
+        .unwrap();
+    assert!(commands(&e.runner, &["drbdsetup disconnect"]).is_empty());
+
+    // After grace period -> disconnect + connect peer 1.
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            t0 + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        commands(&e.runner, &["drbdsetup disconnect", "drbdsetup connect"]),
+        vec!["drbdsetup disconnect spike 1", "drbdsetup connect spike 1"]
     );
 }
 
@@ -3823,6 +3892,7 @@ async fn tick_failures_cleans_up_stale_client() {
 
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let now = std::time::Instant::now();
@@ -3831,6 +3901,7 @@ async fn tick_failures_cleans_up_stale_client() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             now,
@@ -3868,12 +3939,14 @@ async fn agent_serve_metrics_listener_serves_http() {
     let e = env(DV1, fake_node());
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     e.agent
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             std::time::Instant::now(),
@@ -3918,6 +3991,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let t0 = std::time::Instant::now();
@@ -3927,6 +4001,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0,
@@ -3941,6 +4016,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(30),
@@ -3954,6 +4030,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(60),
@@ -3972,6 +4049,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(61),
@@ -3992,6 +4070,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(62),
@@ -4006,6 +4085,7 @@ async fn tick_failures_throttles_node_taint_checks_and_retries_on_error() {
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(63),
@@ -4030,6 +4110,7 @@ async fn tick_failures_forgets_vanished_volumes_and_stays_fail_closed_on_drbd_er
     );
     let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
     let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
     let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
     let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
     let t0 = std::time::Instant::now();
@@ -4039,6 +4120,7 @@ async fn tick_failures_forgets_vanished_volumes_and_stays_fail_closed_on_drbd_er
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0,
@@ -4059,6 +4141,7 @@ async fn tick_failures_forgets_vanished_volumes_and_stays_fail_closed_on_drbd_er
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(5),
@@ -4073,6 +4156,7 @@ async fn tick_failures_forgets_vanished_volumes_and_stays_fail_closed_on_drbd_er
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(5),
@@ -4087,6 +4171,7 @@ async fn tick_failures_forgets_vanished_volumes_and_stays_fail_closed_on_drbd_er
         .tick_failures(
             &mut quorum_tracker,
             &mut standalone_tracker,
+            &mut stale_oos_tracker,
             &mut taint_tracker,
             &mut cleanup_tracker,
             t0 + Duration::from_secs(10),

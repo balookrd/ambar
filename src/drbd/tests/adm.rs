@@ -50,6 +50,18 @@ fn adjust_hands_back_the_output_instead_of_judging_the_code() {
 }
 
 #[test]
+fn disconnect_and_connect_peer_invoke_drbdsetup_with_node_id() {
+    let runner = FakeRunner::new(|_, _| out(0, "", ""));
+    let drbd = Drbd::new(&runner);
+    drbd.disconnect_peer("pvc-abc", 0).unwrap();
+    drbd.connect_peer("pvc-abc", 0).unwrap();
+    assert_eq!(
+        runner.calls(),
+        ["drbdsetup disconnect pvc-abc 0", "drbdsetup connect pvc-abc 0"]
+    );
+}
+
+#[test]
 fn status_finds_the_resource_by_name() {
     let runner = FakeRunner::new(|_, _| out(0, THREE_UPTODATE, ""));
     let drbd = Drbd::new(&runner);
