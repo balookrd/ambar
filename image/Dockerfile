@@ -7,13 +7,13 @@ ARG UTILS_TAG=v9.35.0
 # --- kernel module -----------------------------------------------------------
 FROM debian:trixie AS module
 ARG KVER
-ARG DRBD_TAG
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
- && apt-get install -y --no-install-recommends \
+ && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=60 install -y --no-install-recommends \
       git ca-certificates build-essential kmod coccinelle python3 \
       "linux-headers-${KVER}" \
  && rm -rf /var/lib/apt/lists/*
+ARG DRBD_TAG
 RUN git clone --depth 1 --branch "${DRBD_TAG}" --recursive --shallow-submodules \
       https://github.com/LINBIT/drbd /src
 # SPAAS=false: generate the compat patch with local coccinelle, no network calls.
