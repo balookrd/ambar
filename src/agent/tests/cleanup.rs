@@ -39,6 +39,10 @@ fn res_status(role: Role, open: bool) -> ResourceStatus {
             open,
             quorum: true,
             size: 1024,
+            read: 0,
+            written: 0,
+            upper_pending: 0,
+            lower_pending: 0,
         }],
         connections: Vec::new(),
     }

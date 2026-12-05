@@ -66,6 +66,14 @@ fn a_mounted_primary_is_open_with_quorum() {
         (1000, DiskState::UpToDate, true, false)
     );
     assert_eq!(dev.size, 1_048_476);
+    assert_eq!(
+        (dev.read, dev.written, dev.upper_pending, dev.lower_pending),
+        (997, 1_082_228, 0, 0)
+    );
+    let conn0 = &st.connections[0];
+    assert_eq!((conn0.congested, conn0.ap_in_flight, conn0.rs_in_flight), (false, 0, 0));
+    let pd0 = &conn0.peer_devices[0];
+    assert_eq!((pd0.received, pd0.sent, pd0.pending, pd0.unacked), (0, 884, 0, 0));
     assert!(st.quorum());
     assert!(st.all_peers_connected());
     assert!(st.standalone_peers().is_empty());

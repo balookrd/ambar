@@ -95,6 +95,15 @@ kubectl -n ambar-system exec ds/ambar -c ambar -- ambar replica move my-vol node
 - `ambar_volume_quorum{node, volume}`: `1`, если у тома на узле есть кворум DRBD, иначе `0`.
 - `ambar_volume_standalone_connections{node, volume}`: число соединений тома в состоянии `StandAlone`.
 - `ambar_volume_manual_check_needed{node, volume}`: `1`, если исчерпаны попытки adjust (алерт split-brain), иначе `0`.
+- `ambar_volume_replica_info{node, volume, pvc_namespace, pvc_name, minor, role, disk_state, client, open}`: `1` с метаданными реплики и разрешённым именем PVC (`pvc_namespace`/`pvc_name` из `PersistentVolume.spec.claimRef`).
+- `ambar_volume_size_bytes{node, volume}`: полезный размер DRBD-устройства на узле в байтах.
+- `ambar_volume_read_bytes_total{node, volume}`: суммарный объём локальных чтений с DRBD-устройства в байтах.
+- `ambar_volume_written_bytes_total{node, volume}`: суммарный объём локальных записей на DRBD-устройство в байтах.
+- `ambar_volume_pending_ios{node, volume, layer}`: число ожидающих I/O операций на уровнях `upper` и `lower`.
+- `ambar_volume_peer_sent_bytes_total{node, peer, volume}`: суммарный объём данных репликации, отправленных пиру `peer`, в байтах.
+- `ambar_volume_peer_received_bytes_total{node, peer, volume}`: суммарный объём данных репликации, полученных от пира `peer`, в байтах.
+- `ambar_volume_peer_in_flight{node, peer, volume, kind}`: число запросов `ap` (приложения) и `rs` (ресинхронизации) в полёте до `peer`.
+- `ambar_volume_peer_status{node, peer, volume, connection_state, replication_state, peer_role, peer_disk_state, congested}`: `1`, если соединение с пиром в состоянии `Connected`, иначе `0`.
 - `ambar_module_info{version}`: информационная метрика с версией модуля ядра DRBD.
 
 Классы хранения в [`deploy/storageclass.yaml`](deploy/storageclass.yaml): `ambar-r3` (3 копии, `Delete`), `ambar-r2` (2 копии + witness, `Delete`) и `ambar-r3-retain` (3 копии, `Retain`, рекомендуемый класс для постоянных томов). Метрики экспортируются драйвером в формате Prometheus на порту `:9770/metrics`.

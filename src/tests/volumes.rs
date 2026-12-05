@@ -102,6 +102,8 @@ pub(crate) struct FakeVolumes {
     pub(crate) node_taints: Mutex<BTreeMap<String, Vec<(String, String)>>>,
     pub(crate) taint_checks: AtomicU32,
     pub(crate) pods: Mutex<Vec<k8s_openapi::api::core::v1::Pod>>,
+    pub(crate) claims: Mutex<BTreeMap<String, (String, String)>>,
+    pub(crate) claim_lookups: AtomicU32,
 }
 
 /// A one-shot action of the fake on its own state.
@@ -572,6 +574,14 @@ impl Volumes for FakeVolumes {
             }
         }
         Ok(false)
+    }
+
+    async fn resolve_volume_claim(&self, volume: &str) -> Result<Option<(String, String)>, ApiError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(ApiError::Other("fake API failure".to_string()));
+        }
+        self.claim_lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(self.claims.lock().unwrap().get(volume).cloned())
     }
 
     fn watch(&self) -> BoxStream<'static, Result<String, ApiError>> {

@@ -635,3 +635,74 @@ async fn get_cached_reads_from_reflector_cache_when_listed_without_http() {
     assert!(kv.get_cached("missing").await.unwrap().is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn resolve_volume_claim_has_a_time_limit() {
+    expires(volumes().resolve_volume_claim("pvc-1")).await;
+}
+
+#[tokio::test]
+async fn resolve_volume_claim_extracts_namespace_and_name() {
+    use kube::client::Body;
+    use tonic::codegen::http::{Request, Response, StatusCode};
+
+    let service = tower::service_fn(|req: Request<Body>| async move {
+        let path = req.uri().path();
+        if path.ends_with("/persistentvolumes/pvc-bound") {
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {"name": "pvc-bound"},
+                "spec": {
+                    "claimRef": {
+                        "namespace": "registry",
+                        "name": "registry-data"
+                    }
+                }
+            })
+            .to_string();
+            return Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.into_bytes()))
+                    .unwrap(),
+            );
+        }
+        if path.ends_with("/persistentvolumes/pvc-unbound") {
+            let body = json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {"name": "pvc-unbound"},
+                "spec": {}
+            })
+            .to_string();
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(body.into_bytes()))
+                .unwrap());
+        }
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "reason": "NotFound",
+            "code": 404
+        })
+        .to_string();
+        Ok(Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "application/json")
+            .body(Body::from(body.into_bytes()))
+            .unwrap())
+    });
+
+    let kv = KubeVolumes::new(kube::Client::new(service, "default"));
+    assert_eq!(
+        kv.resolve_volume_claim("pvc-bound").await.unwrap(),
+        Some(("registry".to_string(), "registry-data".to_string()))
+    );
+    assert_eq!(kv.resolve_volume_claim("pvc-unbound").await.unwrap(), None);
+    assert_eq!(kv.resolve_volume_claim("pvc-missing").await.unwrap(), None);
+}

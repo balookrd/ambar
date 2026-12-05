@@ -1868,6 +1868,7 @@ impl Agent {
         quorum_tracker.retain_volumes(&active_volumes);
         standalone_tracker.retain_volumes(&active_volumes);
         stale_oos_tracker.retain_volumes(&active_volumes);
+        self.metrics.retain_claims(&active_volumes);
 
         // Publish Prometheus metrics immediately from local DRBD status before
         // any API calls that may time out during network isolation.
@@ -1886,14 +1887,20 @@ impl Agent {
             DRBD_VERSION.get_or_init(|| loaded).as_deref()
         };
         let publish_metrics = |tainted: bool| {
+            let claims: Vec<Option<(String, String)>> = statuses
+                .iter()
+                .map(|status| self.metrics.get_claim(&status.name))
+                .collect();
             let mut volume_metrics = Vec::with_capacity(statuses.len());
             let mut total_allocated: u64 = 0;
-            for status in &statuses {
+            for (status, claim) in statuses.iter().zip(&claims) {
                 let manual = standalone_tracker.is_manual_check_needed(&status.name);
                 let size = status.device().filter(|d| !d.client).map_or(0, |d| d.size * 1024);
                 total_allocated += size;
                 volume_metrics.push(VolumeMetricData {
                     name: &status.name,
+                    pvc_namespace: claim.as_ref().map(|(ns, _)| ns.as_str()),
+                    pvc_name: claim.as_ref().map(|(_, name)| name.as_str()),
                     status: Some(status),
                     manual_check_needed: manual,
                 });
@@ -2033,6 +2040,24 @@ impl Agent {
                         cleanup::check_and_cleanup_client_with_snapshot(self, name, obj, snapshot, mounted_uids).await;
                 }
             }
+        }
+
+        // 5. Разрешение человекочитаемых имён PVC (namespace/name) для новых томов.
+        let mut claims_updated = false;
+        for status in &statuses {
+            if !crate::model::valid_volume_name(&status.name) {
+                continue;
+            }
+            if self.metrics.get_claim(&status.name).is_some() {
+                continue;
+            }
+            if let Ok(Some((ns, pvc_name))) = self.volumes.resolve_volume_claim(&status.name).await {
+                self.metrics.set_claim(status.name.clone(), ns, pvc_name);
+                claims_updated = true;
+            }
+        }
+        if claims_updated {
+            publish_metrics(self.is_tainted.load(Ordering::SeqCst));
         }
 
         Ok(())

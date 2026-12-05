@@ -199,6 +199,11 @@ pub trait Volumes: Send + Sync {
         volume: &str,
         mounted_uids: &[String],
     ) -> Result<bool, ApiError>;
+    /// Resolves `(pvc_namespace, pvc_name)` from the `PersistentVolume` object `volume`.
+    /// Returns `Ok(None)` when the PV does not exist or has no `claimRef`.
+    async fn resolve_volume_claim(&self, _volume: &str) -> Result<Option<(String, String)>, ApiError> {
+        Ok(None)
+    }
     /// Names of the objects that were added, changed or deleted, starting
     /// with every existing object. Call once; the stream does not end.
     fn watch(&self) -> BoxStream<'static, Result<String, ApiError>>;
@@ -932,6 +937,23 @@ impl Volumes for KubeVolumes {
             }
         }
         Ok(false)
+    }
+
+    async fn resolve_volume_claim(&self, volume: &str) -> Result<Option<(String, String)>, ApiError> {
+        let pvs: Api<k8s_openapi::api::core::v1::PersistentVolume> = Api::all(self.client.clone());
+        let Some(pv) = call(pvs.get_opt(volume)).await? else {
+            return Ok(None);
+        };
+        let Some(claim_ref) = pv.spec.and_then(|s| s.claim_ref) else {
+            return Ok(None);
+        };
+        let (Some(ns), Some(name)) = (claim_ref.namespace, claim_ref.name) else {
+            return Ok(None);
+        };
+        if ns.is_empty() || name.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((ns, name)))
     }
 
     fn watch(&self) -> BoxStream<'static, Result<String, ApiError>> {

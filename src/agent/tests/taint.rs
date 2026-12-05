@@ -15,6 +15,10 @@ fn status(name: &str, role: Role, open: bool, quorum: bool) -> ResourceStatus {
             open,
             quorum,
             size: 1024,
+            read: 0,
+            written: 0,
+            upper_pending: 0,
+            lower_pending: 0,
         }],
         connections: Vec::new(),
     }

@@ -95,6 +95,15 @@ Exported Prometheus metrics:
 - `ambar_volume_quorum{node, volume}`: `1` if the volume has DRBD quorum on the node, `0` otherwise.
 - `ambar_volume_standalone_connections{node, volume}`: count of peer connections in `StandAlone` state.
 - `ambar_volume_manual_check_needed{node, volume}`: `1` if auto-adjust attempts are exhausted (split-brain alert), `0` otherwise.
+- `ambar_volume_replica_info{node, volume, pvc_namespace, pvc_name, minor, role, disk_state, client, open}`: `1` with replica metadata and resolved PVC claim (`pvc_namespace`/`pvc_name` from `PersistentVolume.spec.claimRef`).
+- `ambar_volume_size_bytes{node, volume}`: usable DRBD device size on the node in bytes.
+- `ambar_volume_read_bytes_total{node, volume}`: cumulative bytes read locally from the DRBD device.
+- `ambar_volume_written_bytes_total{node, volume}`: cumulative bytes written locally to the DRBD device.
+- `ambar_volume_pending_ios{node, volume, layer}`: pending I/O requests on `upper` and `lower` DRBD layers.
+- `ambar_volume_peer_sent_bytes_total{node, peer, volume}`: cumulative replication bytes sent to `peer`.
+- `ambar_volume_peer_received_bytes_total{node, peer, volume}`: cumulative replication bytes received from `peer`.
+- `ambar_volume_peer_in_flight{node, peer, volume, kind}`: in-flight `ap` (application) and `rs` (resync) requests to `peer`.
+- `ambar_volume_peer_status{node, peer, volume, connection_state, replication_state, peer_role, peer_disk_state, congested}`: `1` when peer connection is `Connected`, `0` otherwise.
 - `ambar_module_info{version}`: DRBD kernel module version info metric.
 
 StorageClasses in [`deploy/storageclass.yaml`](deploy/storageclass.yaml): `ambar-r3` (3 replicas, `Delete`), `ambar-r2` (2 replicas + witness, `Delete`), and `ambar-r3-retain` (3 replicas, `Retain`, recommended for persistent workloads). Metrics are exported by the driver in Prometheus format on port `:9770/metrics`.

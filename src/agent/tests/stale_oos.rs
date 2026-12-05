@@ -18,6 +18,10 @@ fn resource(role: Role, disk_state: DiskState, quorum: bool, connections: Vec<Co
             open: false,
             quorum,
             size: 266144,
+            read: 0,
+            written: 0,
+            upper_pending: 0,
+            lower_pending: 0,
         }],
         connections,
     }
@@ -37,12 +41,19 @@ fn peer(
         name: name.into(),
         connection_state: conn_state,
         peer_role,
+        congested: false,
+        ap_in_flight: 0,
+        rs_in_flight: 0,
         peer_devices: vec![PeerDevice {
             volume: 0,
             replication_state: replication_state.into(),
             peer_disk_state,
             peer_client: peer_disk_state == DiskState::Diskless,
             out_of_sync,
+            received: 0,
+            sent: 0,
+            pending: 0,
+            unacked: 0,
         }],
     }
 }

@@ -17,6 +17,10 @@ fn resource(name: &str, role: Role, states: &[ConnectionState]) -> ResourceStatu
             open: role == Role::Primary,
             quorum: true,
             size: 1024,
+            read: 0,
+            written: 0,
+            upper_pending: 0,
+            lower_pending: 0,
         }],
         connections: states
             .iter()
@@ -26,6 +30,9 @@ fn resource(name: &str, role: Role, states: &[ConnectionState]) -> ResourceStatu
                 name: format!("peer{}", i + 2),
                 connection_state: state,
                 peer_role: Role::Secondary,
+                congested: false,
+                ap_in_flight: 0,
+                rs_in_flight: 0,
                 peer_devices: Vec::new(),
             })
             .collect(),

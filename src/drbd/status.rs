@@ -130,6 +130,16 @@ pub struct Device {
     /// Usable size in KiB; 0 when DRBD does not report it.
     #[serde(default)]
     pub size: u64,
+    /// Прочитано с устройства DRBD в КиБ; 0 при отсутствии поля.
+    #[serde(default)]
+    pub read: u64,
+    /// Записано на устройство DRBD в КиБ; 0 при отсутствии поля.
+    #[serde(default)]
+    pub written: u64,
+    #[serde(default, rename = "upper-pending")]
+    pub upper_pending: u32,
+    #[serde(default, rename = "lower-pending")]
+    pub lower_pending: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -145,6 +155,16 @@ pub struct PeerDevice {
     /// KiB that still have to be resynchronised with this peer.
     #[serde(rename = "out-of-sync")]
     pub out_of_sync: u64,
+    /// Получено от пира в КиБ; 0 при отсутствии поля.
+    #[serde(default)]
+    pub received: u64,
+    /// Отправлено пиру в КиБ; 0 при отсутствии поля.
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub pending: u32,
+    #[serde(default)]
+    pub unacked: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -156,6 +176,12 @@ pub struct Connection {
     pub connection_state: ConnectionState,
     #[serde(rename = "peer-role")]
     pub peer_role: Role,
+    #[serde(default)]
+    pub congested: bool,
+    #[serde(default, rename = "ap-in-flight")]
+    pub ap_in_flight: u32,
+    #[serde(default, rename = "rs-in-flight")]
+    pub rs_in_flight: u32,
     pub peer_devices: Vec<PeerDevice>,
 }
 

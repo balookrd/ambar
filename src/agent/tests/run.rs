@@ -2975,12 +2975,19 @@ fn retire_reasons_checks_all_rules() {
             peer_node_id: 1,
             connection_state: dv2_state,
             peer_role: Role::Primary, // peer Primary does NOT prevent retiring
+            congested: false,
+            ap_in_flight: 0,
+            rs_in_flight: 0,
             peer_devices: vec![crate::drbd::status::PeerDevice {
                 volume: 0,
                 replication_state: "Established".to_string(),
                 peer_disk_state: dv2_disk,
                 peer_client: false,
                 out_of_sync: 0,
+                received: 0,
+                sent: 0,
+                pending: 0,
+                unacked: 0,
             }],
         };
         let dv3_conn = crate::drbd::status::Connection {
@@ -2988,12 +2995,19 @@ fn retire_reasons_checks_all_rules() {
             peer_node_id: 2,
             connection_state: dv3_state,
             peer_role: Role::Secondary,
+            congested: false,
+            ap_in_flight: 0,
+            rs_in_flight: 0,
             peer_devices: vec![crate::drbd::status::PeerDevice {
                 volume: 0,
                 replication_state: "Established".to_string(),
                 peer_disk_state: DiskState::Diskless,
                 peer_client: true,
                 out_of_sync: 0,
+                received: 0,
+                sent: 0,
+                pending: 0,
+                unacked: 0,
             }],
         };
         let mut connections = vec![dv2_conn, dv3_conn];
@@ -3003,12 +3017,19 @@ fn retire_reasons_checks_all_rules() {
                 peer_node_id: 3,
                 connection_state: dv4_state,
                 peer_role: Role::Secondary,
+                congested: false,
+                ap_in_flight: 0,
+                rs_in_flight: 0,
                 peer_devices: vec![crate::drbd::status::PeerDevice {
                     volume: 0,
                     replication_state: "Established".to_string(),
                     peer_disk_state: DiskState::Diskless,
                     peer_client: true,
                     out_of_sync: 0,
+                    received: 0,
+                    sent: 0,
+                    pending: 0,
+                    unacked: 0,
                 }],
             });
         }
@@ -3025,6 +3046,10 @@ fn retire_reasons_checks_all_rules() {
                 open: false,
                 quorum: true,
                 size: 1048576,
+                read: 0,
+                written: 0,
+                upper_pending: 0,
+                lower_pending: 0,
             }],
             connections,
         }
@@ -3978,6 +4003,95 @@ async fn agent_serve_metrics_listener_serves_http() {
 
     shutdown.cancel();
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn tick_failures_resolves_and_caches_pvc_claims() {
+    let (e, status) = configured_env(
+        DV1,
+        kernel_json(DV1, |s| {
+            s["role"] = json!("Primary");
+            s["devices"][0]["open"] = json!(true);
+            s["devices"][0]["quorum"] = json!(true);
+        }),
+        true,
+    );
+    e.volumes.claims.lock().unwrap().insert(
+        VOLUME.to_string(),
+        ("registry".to_string(), "registry-data".to_string()),
+    );
+
+    let mut quorum_tracker = crate::agent::quorum::QuorumTracker::new(Duration::from_secs(30));
+    let mut standalone_tracker = crate::agent::standalone::StandaloneTracker::new(3, Duration::from_secs(5));
+    let mut stale_oos_tracker = crate::agent::stale_oos::StaleOutOfSyncTracker::default();
+    let mut taint_tracker = crate::agent::taint::TaintTracker::new(Duration::from_secs(60));
+    let mut cleanup_tracker = crate::agent::cleanup::CleanupTracker::new(Duration::from_secs(30));
+    let now = std::time::Instant::now();
+
+    // 1. Первый тик разрешает PV -> PVC и обновляет метрику.
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.volumes.claim_lookups.load(Ordering::SeqCst), 1);
+    let metrics = e.agent.metrics.get();
+    assert!(
+        metrics.contains(
+            "ambar_volume_replica_info{node=\"lima-dv-1\",volume=\"spike\",pvc_namespace=\"registry\",pvc_name=\"registry-data\""
+        ),
+        "{metrics}"
+    );
+
+    // 2. Повторный тик использует кэш и не дёргает API повторно.
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            now + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.volumes.claim_lookups.load(Ordering::SeqCst), 1);
+
+    // 3. Исчезновение тома очищает кэш; возвращение тома снова делает один запрос к API.
+    let saved = status.lock().unwrap().clone();
+    *status.lock().unwrap() = EMPTY_KERNEL.to_string();
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            now + Duration::from_secs(4),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.agent.metrics.get_claim(VOLUME), None);
+
+    *status.lock().unwrap() = saved;
+    e.agent
+        .tick_failures(
+            &mut quorum_tracker,
+            &mut standalone_tracker,
+            &mut stale_oos_tracker,
+            &mut taint_tracker,
+            &mut cleanup_tracker,
+            now + Duration::from_secs(6),
+        )
+        .await
+        .unwrap();
+    assert_eq!(e.volumes.claim_lookups.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
